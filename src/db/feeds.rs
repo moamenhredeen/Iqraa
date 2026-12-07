@@ -1,0 +1,262 @@
+//! Feed (subscription) queries. All functions are synchronous and run on the
+//! database thread via [`super::Db::call`].
+
+use rusqlite::{Connection, params};
+
+use super::{DbError, articles};
+use crate::model::{FeedId, FeedMeta, FeedToFetch, NewArticle};
+
+/// A feed to subscribe to, as checked by the Add feed flow.
+#[derive(Debug, Clone)]
+pub struct NewFeed {
+    pub url: String,
+    pub meta: FeedMeta,
+}
+
+fn map_unique(e: rusqlite::Error) -> DbError {
+    match &e {
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            DbError::DuplicateFeed
+        }
+        _ => DbError::Sqlite(e),
+    }
+}
+
+/// Inserts a feed together with its current articles in one transaction.
+/// The feed counts as fetched `now`, so the scheduler does not refetch it at once.
+pub fn subscribe(
+    conn: &mut Connection,
+    feed: &NewFeed,
+    articles: &[NewArticle],
+    now: i64,
+) -> Result<FeedId, DbError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO feeds (url, title, site_url, etag, last_modified, last_fetched_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![
+            feed.url,
+            feed.meta.title,
+            feed.meta.site_url,
+            feed.meta.etag,
+            feed.meta.last_modified,
+            now
+        ],
+    )
+    .map_err(map_unique)?;
+    let id = FeedId(tx.last_insert_rowid());
+    articles::insert_many(&tx, id, articles, now)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Deletes a feed; its articles go with it (ON DELETE CASCADE).
+pub fn delete(conn: &Connection, id: FeedId) -> Result<(), DbError> {
+    conn.execute("DELETE FROM feeds WHERE id = ?1", [id.0])?;
+    Ok(())
+}
+
+pub fn count(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?)
+}
+
+fn to_fetch(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedToFetch> {
+    Ok(FeedToFetch {
+        id: FeedId(row.get(0)?),
+        url: row.get(1)?,
+        etag: row.get(2)?,
+        last_modified: row.get(3)?,
+    })
+}
+
+/// Feeds never fetched, or last fetched at least `interval_secs` before `now`.
+pub fn due(conn: &Connection, now: i64, interval_secs: i64) -> Result<Vec<FeedToFetch>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, url, etag, last_modified FROM feeds
+         WHERE last_fetched_at IS NULL OR ?1 - last_fetched_at >= ?2
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![now, interval_secs], to_fetch)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Every subscribed feed (manual "fetch all now").
+pub fn all(conn: &Connection) -> Result<Vec<FeedToFetch>, DbError> {
+    let mut stmt = conn.prepare("SELECT id, url, etag, last_modified FROM feeds ORDER BY id")?;
+    let rows = stmt.query_map([], to_fetch)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Stores a successful fetch: feed metadata, validators and new articles, in one
+/// transaction. Clears any recorded error. Returns the number of new articles.
+pub fn record_parsed(
+    conn: &mut Connection,
+    id: FeedId,
+    now: i64,
+    meta: &FeedMeta,
+    articles: &[NewArticle],
+) -> Result<usize, DbError> {
+    let tx = conn.transaction()?;
+    let updated = tx.execute(
+        "UPDATE feeds SET
+            title = COALESCE(?2, title),
+            site_url = COALESCE(?3, site_url),
+            etag = ?4,
+            last_modified = ?5,
+            last_fetched_at = ?6,
+            last_error = NULL,
+            error_count = 0
+         WHERE id = ?1",
+        params![id.0, meta.title, meta.site_url, meta.etag, meta.last_modified, now],
+    )?;
+    // The feed may have been removed while its fetch was in flight.
+    let inserted = if updated == 0 {
+        0
+    } else {
+        articles::insert_many(&tx, id, articles, now)?
+    };
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// "Not modified": counts as a successful fetch with no new articles.
+pub fn record_not_modified(conn: &Connection, id: FeedId, now: i64) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE feeds SET last_fetched_at = ?2, last_error = NULL, error_count = 0 WHERE id = ?1",
+        params![id.0, now],
+    )?;
+    Ok(())
+}
+
+/// Records a failed fetch. The feed is retried at its normal interval.
+pub fn record_failure(conn: &Connection, id: FeedId, now: i64, error: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE feeds SET last_fetched_at = ?2, last_error = ?3, error_count = error_count + 1
+         WHERE id = ?1",
+        params![id.0, now, error],
+    )?;
+    Ok(())
+}
+
+/// Fetch state of a feed: (last_error, error_count, last_fetched_at).
+#[cfg(test)]
+pub type FetchState = (Option<String>, i64, Option<i64>);
+
+#[cfg(test)]
+pub fn fetch_state(
+    conn: &Connection,
+    id: FeedId,
+) -> Result<Option<FetchState>, DbError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT last_error, error_count, last_fetched_at FROM feeds WHERE id = ?1",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::db::migrations;
+
+    pub fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        migrations::migrate(&mut c).unwrap();
+        c
+    }
+
+    pub fn new_feed(url: &str) -> NewFeed {
+        NewFeed {
+            url: url.into(),
+            meta: FeedMeta { title: Some(format!("Feed {url}")), ..Default::default() },
+        }
+    }
+
+    pub fn article(guid: &str, published_at: Option<i64>) -> NewArticle {
+        NewArticle {
+            guid: guid.into(),
+            title: Some(format!("Title {guid}")),
+            url: Some(format!("https://example.com/{guid}")),
+            author: None,
+            published_at,
+        }
+    }
+
+    #[test]
+    fn duplicate_url_is_rejected() {
+        let mut c = conn();
+        subscribe(&mut c, &new_feed("https://a.example/feed"), &[], 0).unwrap();
+        let err = subscribe(&mut c, &new_feed("https://a.example/feed"), &[], 0).unwrap_err();
+        assert!(matches!(err, DbError::DuplicateFeed));
+        assert_eq!(count(&c).unwrap(), 1);
+    }
+
+    #[test]
+    fn delete_cascades_to_articles() {
+        let mut c = conn();
+        let a = subscribe(&mut c, &new_feed("https://a"), &[article("1", None), article("2", None)], 0).unwrap();
+        let b = subscribe(&mut c, &new_feed("https://b"), &[article("1", None)], 0).unwrap();
+        delete(&c, a).unwrap();
+        let remaining: Vec<i64> = c
+            .prepare("SELECT feed_id FROM articles")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec![b.0]);
+        assert_eq!(count(&c).unwrap(), 1);
+    }
+
+    #[test]
+    fn due_respects_interval_and_never_fetched() {
+        let mut c = conn();
+        let fresh = subscribe(&mut c, &new_feed("https://fresh"), &[], 1_000).unwrap();
+        let stale = subscribe(&mut c, &new_feed("https://stale"), &[], 1_000).unwrap();
+        c.execute("UPDATE feeds SET last_fetched_at = NULL WHERE id = ?1", [stale.0]).unwrap();
+        let due_ids: Vec<_> = due(&c, 1_000 + 60, 1800).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(due_ids, vec![stale]);
+        let due_ids: Vec<_> = due(&c, 1_000 + 1800, 1800).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(due_ids, vec![fresh, stale]);
+    }
+
+    #[test]
+    fn failure_then_success_resets_error() {
+        let mut c = conn();
+        let id = subscribe(&mut c, &new_feed("https://x"), &[], 0).unwrap();
+        record_failure(&c, id, 10, "boom").unwrap();
+        record_failure(&c, id, 20, "boom again").unwrap();
+        assert_eq!(fetch_state(&c, id).unwrap(), Some((Some("boom again".into()), 2, Some(20))));
+        let meta = FeedMeta { etag: Some("\"v2\"".into()), ..Default::default() };
+        let n = record_parsed(&mut c, id, 30, &meta, &[article("n", None)]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fetch_state(&c, id).unwrap(), Some((None, 0, Some(30))));
+        let etag: Option<String> =
+            c.query_row("SELECT etag FROM feeds WHERE id = ?1", [id.0], |r| r.get(0)).unwrap();
+        assert_eq!(etag.as_deref(), Some("\"v2\""));
+    }
+
+    #[test]
+    fn not_modified_clears_error() {
+        let mut c = conn();
+        let id = subscribe(&mut c, &new_feed("https://x"), &[], 0).unwrap();
+        record_failure(&c, id, 10, "boom").unwrap();
+        record_not_modified(&c, id, 40).unwrap();
+        assert_eq!(fetch_state(&c, id).unwrap(), Some((None, 0, Some(40))));
+    }
+
+    #[test]
+    fn parsed_result_for_removed_feed_is_ignored() {
+        let mut c = conn();
+        let id = subscribe(&mut c, &new_feed("https://x"), &[], 0).unwrap();
+        delete(&c, id).unwrap();
+        let n = record_parsed(&mut c, id, 5, &FeedMeta::default(), &[article("a", None)]).unwrap();
+        assert_eq!(n, 0);
+    }
+}

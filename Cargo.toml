@@ -1,6 +1,23 @@
 [package]
-name = "Iqraa"
+name = "iqraa"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+chrono = "0.4.45"
+directories = "6.0.0"
+feed-rs = "3.1.0"
+futures = "0.3.34"
+iced = { version = "0.14", features = ["tokio"] }
+open = "5.4.5"
+reqwest = { version = "0.13", features = ["gzip"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+scraper = "0.29.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["net", "io-util", "rt-multi-thread", "macros", "time"] }
