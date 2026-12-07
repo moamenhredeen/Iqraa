@@ -24,7 +24,7 @@ use crate::shell::{self, ShellEvent, tray::Tray};
 use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
 use crate::ui::list::{self, ROW_HEIGHT};
-use crate::ui::title_bar;
+use crate::ui::{status_bar, title_bar};
 use crate::ui::notice::{self, Notice};
 use crate::ui::picker::{self, Picker, PickerItem, PickerMsg};
 use crate::ui::feed_tree::{self, FeedStatus, FeedTree, TreeFeed, TreeMsg};
@@ -33,6 +33,8 @@ use crate::opml;
 const INITIAL_SIZE: Size = Size::new(960.0, 640.0);
 const MIN_SIZE: Size = Size::new(480.0, 320.0);
 const TICK: Duration = Duration::from_secs(60);
+/// How long a transient status bar message stays.
+const STATUS_MESSAGE_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone)]
 pub struct ListData {
@@ -41,6 +43,8 @@ pub struct ListData {
     articles: Vec<ArticleRow>,
     feed_count: i64,
     unread_total: i64,
+    counts: articles::ViewCounts,
+    health: feeds::FetchHealth,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +68,9 @@ pub enum Message {
 
     ArticlesLoaded(Result<ListData, String>),
     Tick,
-    FeedsDue { cycle: CycleId, result: Result<Vec<FeedToFetch>, String> },
+    FeedsDue { cycle: CycleId, manual: bool, result: Result<Vec<FeedToFetch>, String> },
+    HealthLoaded(Result<feeds::FetchHealth, String>),
+    StatusExpired(u64),
     FeedFetched { cycle: CycleId, title: String, report: FetchReport },
 
     KeyPressed { key: Key, modified_key: Key, modifiers: Modifiers },
@@ -101,7 +107,8 @@ enum Overlay {
     AddFeed(AddFeed),
     Confirm(PendingAction),
     Palette(Picker<Command>),
-    FeedPicker(Picker<FeedSummary>),
+    /// `None` is the "All feeds" entry.
+    FeedPicker(Picker<Option<FeedSummary>>),
     ThemePicker(Picker<Theme>),
     OpmlImport(ImportReview),
     OpmlExport(ExportSelection),
@@ -141,6 +148,16 @@ pub struct App {
     in_flight: HashSet<FeedId>,
     overlay: Option<Overlay>,
     next_request: u64,
+    /// Show the status bar (`ui.status_bar`).
+    status_bar: bool,
+    /// Counts of the current view and fetch health, for the status bar.
+    view_counts: articles::ViewCounts,
+    health: feeds::FetchHealth,
+    /// Fetch progress since fetching last became busy; reset when idle.
+    fetch_started: usize,
+    fetch_done: usize,
+    /// Transient status bar message with its id (for expiry).
+    status_message: Option<(u64, String)>,
     /// A native file dialog is open (prevents opening a second one).
     dialog_pending: bool,
     window_height: f32,
@@ -259,6 +276,12 @@ impl App {
             overlay: (!problems.is_empty())
                 .then(|| Overlay::Notice(Notice::config_problems(&problems, config_path_display()))),
             next_request: 0,
+            status_bar: config.status_bar,
+            view_counts: articles::ViewCounts::default(),
+            health: feeds::FetchHealth::default(),
+            fetch_started: 0,
+            fetch_done: 0,
+            status_message: None,
             dialog_pending: false,
             window_height: INITIAL_SIZE.height,
             scroll_y: 0.0,
@@ -320,6 +343,8 @@ impl App {
                         articles: articles::list_newest(c, articles::LIST_LIMIT, feed)?,
                         feed_count: feeds::count(c)?,
                         unread_total: articles::unread_count(c)?,
+                        counts: articles::view_counts(c, feed)?,
+                        health: feeds::health(c)?,
                     })
                 })
                 .await
@@ -359,7 +384,7 @@ impl App {
     fn scroll_into_view(&mut self, index: usize) -> Task<Message> {
         let top = index as f32 * ROW_HEIGHT;
         let bottom = top + ROW_HEIGHT;
-        let viewport = self.window_height - title_bar::HEIGHT;
+        let viewport = self.window_height - title_bar::HEIGHT - self.status_bar_height();
         let target = if top < self.scroll_y {
             top
         } else if bottom > self.scroll_y + viewport {
@@ -369,6 +394,41 @@ impl App {
         };
         self.scroll_y = target;
         operation::scroll_to(list::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: target })
+    }
+
+    fn status_bar_height(&self) -> f32 {
+        if self.status_bar { status_bar::HEIGHT } else { 0.0 }
+    }
+
+    /// Shows a transient status bar message; it expires after a few seconds
+    /// unless a newer message replaced it. Dropped when the bar is hidden.
+    fn show_status(&mut self, text: impl Into<String>) -> Task<Message> {
+        if !self.status_bar {
+            return Task::none();
+        }
+        self.next_request += 1;
+        let id = self.next_request;
+        self.status_message = Some((id, text.into()));
+        Task::perform(tokio::time::sleep(STATUS_MESSAGE_TIME), move |_| Message::StatusExpired(id))
+    }
+
+    /// Reports a successful result: in the status bar, or as a notice when the
+    /// bar is hidden.
+    fn report_result(&mut self, title: &str, status: String, notice: String) -> Task<Message> {
+        if self.status_bar {
+            self.show_status(status)
+        } else {
+            self.overlay = Some(Overlay::Notice(Notice::message(title, notice)));
+            Task::none()
+        }
+    }
+
+    fn load_health(&self) -> Task<Message> {
+        let db = self.db.clone();
+        Task::perform(
+            async move { db.call(|c| feeds::health(c)).await.map_err(|e| e.to_string()) },
+            Message::HealthLoaded,
+        )
     }
 
     fn scroll_to_top(&mut self) -> Task<Message> {
@@ -389,7 +449,7 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())
             },
-            move |result| Message::FeedsDue { cycle, result },
+            move |result| Message::FeedsDue { cycle, manual: all, result },
         )
     }
 
@@ -646,6 +706,8 @@ impl App {
                 }
                 self.articles = data.articles;
                 self.feed_count = data.feed_count;
+                self.view_counts = data.counts;
+                self.health = data.health;
                 self.set_unread_total(data.unread_total);
                 if self.selected_index().is_none() {
                     self.selected = None;
@@ -656,9 +718,23 @@ impl App {
                 tracing::error!(error = %e, "could not load articles");
                 Task::none()
             }
+            Message::HealthLoaded(Ok(health)) => {
+                self.health = health;
+                Task::none()
+            }
+            Message::HealthLoaded(Err(e)) => {
+                tracing::error!(error = %e, "could not load fetch health");
+                Task::none()
+            }
+            Message::StatusExpired(id) => {
+                if self.status_message.as_ref().is_some_and(|(current, _)| *current == id) {
+                    self.status_message = None;
+                }
+                Task::none()
+            }
 
             Message::Tick => self.fetch_due(false),
-            Message::FeedsDue { cycle, result: Ok(feeds) } => {
+            Message::FeedsDue { cycle, manual, result: Ok(feeds) } => {
                 let tasks: Vec<_> = feeds
                     .into_iter()
                     .filter(|f| self.in_flight.insert(f.id))
@@ -669,7 +745,8 @@ impl App {
                         })
                     })
                     .collect();
-                self.cycles.started(cycle, tasks.len());
+                self.cycles.started(cycle, tasks.len(), manual);
+                self.fetch_started += tasks.len();
                 tracing::debug!(cycle, starting = tasks.len(), in_flight = self.in_flight.len(), "fetch cycle");
                 Task::batch(tasks)
             }
@@ -679,12 +756,30 @@ impl App {
             }
             Message::FeedFetched { cycle, title, report } => {
                 self.in_flight.remove(&report.feed_id);
+                self.fetch_done += 1;
                 tracing::debug!(cycle, feed = report.feed_id.0, result = ?report.result, "fetched");
                 let new = *report.result.as_ref().unwrap_or(&0);
-                if let Some(news) = self.cycles.finished(cycle, &title, new) {
-                    self.notify(&news);
+                let mut tasks = Vec::new();
+                if let Some(done) = self.cycles.finished(cycle, &title, new) {
+                    self.notify(&done.new);
+                    if let Some((title, _)) = notify::summary(&done.new) {
+                        // The toast is suppressed while focused: say it here instead.
+                        if self.window.is_some() && self.focused {
+                            tasks.push(self.show_status(title));
+                        }
+                    } else if done.manual {
+                        tasks.push(self.show_status("No new articles"));
+                    }
                 }
-                if new > 0 { self.load_list() } else { Task::none() }
+                if self.in_flight.is_empty() {
+                    self.fetch_started = 0;
+                    self.fetch_done = 0;
+                    tasks.push(self.load_health());
+                }
+                if new > 0 {
+                    tasks.push(self.load_list());
+                }
+                Task::batch(tasks)
             }
 
             Message::KeyPressed { key, modified_key, modifiers } => {
@@ -739,7 +834,11 @@ impl App {
             Message::ReadSaved { id, previous, result } => {
                 match result {
                     // read -> unread adds one unread; unread -> read removes one
-                    Ok(()) => self.set_unread_total(self.unread_total + if previous { 1 } else { -1 }),
+                    Ok(()) => {
+                        let delta = if previous { 1 } else { -1 };
+                        self.set_unread_total(self.unread_total + delta);
+                        self.view_counts.unread = (self.view_counts.unread + delta).max(0);
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "could not save read state");
                         if let Some(a) = self.articles.iter_mut().find(|a| a.id == id) {
@@ -792,14 +891,23 @@ impl App {
                 if self.overlay.is_some() {
                     return Task::none(); // something else opened meanwhile
                 }
-                let items = list
+                let unread_detail = |unread: i64| if unread > 0 { format!("{unread} unread") } else { String::new() };
+                // "All feeds" first (clears the filter); omitted without feeds, so
+                // the picker keeps its "No feeds" state.
+                let all = (!list.is_empty()).then(|| PickerItem {
+                    label: "All feeds".to_owned(),
+                    keys: Vec::new(),
+                    detail: unread_detail(self.unread_total),
+                    value: None,
+                });
+                let items = all
                     .into_iter()
-                    .map(|f| PickerItem {
+                    .chain(list.into_iter().map(|f| PickerItem {
                         label: f.title.clone(),
                         keys: Vec::new(),
-                        detail: if f.unread > 0 { format!("{} unread", f.unread) } else { String::new() },
-                        value: f,
-                    })
+                        detail: unread_detail(f.unread),
+                        value: Some(f),
+                    }))
                     .collect();
                 self.overlay = Some(Overlay::FeedPicker(Picker::new(items)));
                 operation::focus(picker::INPUT_ID)
@@ -815,7 +923,11 @@ impl App {
                 match picker_step(picker, msg) {
                     PickerStep::Nothing => Task::none(),
                     PickerStep::Task(task) => task,
-                    PickerStep::Chosen(feed) => {
+                    PickerStep::Chosen(None) => {
+                        self.overlay = None;
+                        self.run(Command::ViewAllFeeds)
+                    }
+                    PickerStep::Chosen(Some(feed)) => {
                         self.overlay = None;
                         self.filter = Some(FeedFilter { id: feed.id, title: feed.title });
                         self.selected = None;
@@ -845,13 +957,13 @@ impl App {
             Message::ImportTree(msg) => self.update_tree(msg, true),
             Message::ExportTree(msg) => self.update_tree(msg, false),
             Message::OpmlImported(Ok(n)) => {
-                let text = if n == 1 { "1 feed imported.".to_owned() } else { format!("{n} feeds imported.") };
-                self.overlay = Some(Overlay::Notice(Notice::message("Import finished", text)));
+                let text = if n == 1 { "1 feed imported".to_owned() } else { format!("{n} feeds imported") };
+                let report = self.report_result("Import finished", text.clone(), format!("{text}."));
                 if n == 0 {
-                    return Task::none();
+                    return report;
                 }
                 // New feeds were never fetched, so they are due right away.
-                Task::batch([self.fetch_due(false), self.load_list()])
+                Task::batch([report, self.fetch_due(false), self.load_list()])
             }
             Message::OpmlImported(Err(e)) => {
                 self.overlay = Some(Overlay::Notice(Notice::message("Import failed", e)));
@@ -878,15 +990,17 @@ impl App {
             }
             Message::OpmlExported(result) => {
                 self.dialog_pending = false;
-                self.overlay = match result {
-                    Ok(None) => None,
+                match result {
+                    Ok(None) => Task::none(),
                     Ok(Some((n, path))) => {
                         let feeds = if n == 1 { "1 feed".to_owned() } else { format!("{n} feeds") };
-                        Some(Overlay::Notice(Notice::message("Export finished", format!("Exported {feeds} to {path}"))))
+                        self.report_result("Export finished", format!("Exported {feeds}"), format!("Exported {feeds} to {path}"))
                     }
-                    Err(e) => Some(Overlay::Notice(Notice::message("Export failed", e))),
-                };
-                Task::none()
+                    Err(e) => {
+                        self.overlay = Some(Overlay::Notice(Notice::message("Export failed", e)));
+                        Task::none()
+                    }
+                }
             }
             Message::ThemePicker(msg) => {
                 let Some(Overlay::ThemePicker(picker)) = &mut self.overlay else {
@@ -1058,7 +1172,6 @@ impl App {
         let bar = title_bar::view(
             self.filter.as_ref().map(|f| f.title.as_str()),
             self.maximized,
-            !self.in_flight.is_empty(),
         );
         let list = list::view(list::ListView {
             articles: &self.articles,
@@ -1069,16 +1182,40 @@ impl App {
             now,
         });
 
+        // The widget tree keeps the same shape whether an overlay is open or not:
+        // iced rebuilds a subtree whose widget type changes, which would re-lay out
+        // every article row each time an overlay opens or closes. Optional layers
+        // are pushed onto a stack that is always there.
         // Overlays cover only the content below the bar, so window buttons stay usable.
-        let content: Element<'_, Message> = match self.overlay_view() {
-            Some(overlay) => stack![list, overlay].into(),
-            None => list,
-        };
-        let window_body = column![bar, content];
-        if self.maximized {
-            window_body.into()
-        } else {
-            stack![window_body, title_bar::resize_zones()].into()
+        let mut content = stack![list];
+        if let Some(overlay) = self.overlay_view() {
+            content = content.push(overlay);
+        }
+        let mut window_body = column![bar, content];
+        if self.status_bar {
+            window_body = window_body.push(status_bar::view(self.status_view(now)));
+        }
+        let mut window = stack![window_body];
+        if !self.maximized {
+            window = window.push(title_bar::resize_zones());
+        }
+        window.into()
+    }
+
+    fn status_view(&self, now: i64) -> status_bar::StatusView<'_> {
+        let has_feeds = self.feed_count > 0;
+        let listed = self.articles.len();
+        let fetching = !self.in_flight.is_empty();
+        status_bar::StatusView {
+            counts: has_feeds.then(|| status_bar::counts_label(self.view_counts, listed)),
+            position: self.selected_index().map(|i| status_bar::position_label(i, listed)),
+            message: self.status_message.as_ref().map(|(_, text)| text.as_str()),
+            fetch: has_feeds.then(|| {
+                let progress = fetching.then_some((self.fetch_done, self.fetch_started));
+                status_bar::fetch_label(progress, self.health.last_success, now)
+            }),
+            failing: if has_feeds { &self.health.failing } else { &[] },
+            palette_key: self.keymap.display_for(Command::PaletteOpen),
         }
     }
 

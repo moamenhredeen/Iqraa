@@ -201,6 +201,25 @@ pub fn record_failure(conn: &Connection, id: FeedId, now: i64, error: &str) -> R
     Ok(())
 }
 
+/// Fetch health for the status bar.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FetchHealth {
+    /// Latest fetch time of feeds whose last fetch succeeded.
+    pub last_success: Option<i64>,
+    /// Feeds whose last fetch failed: (title, error), sorted by title.
+    pub failing: Vec<(String, String)>,
+}
+
+pub fn health(conn: &Connection) -> Result<FetchHealth, DbError> {
+    let last_success =
+        conn.query_row("SELECT MAX(last_fetched_at) FROM feeds WHERE last_error IS NULL", [], |r| r.get(0))?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(title, url) AS name, last_error FROM feeds
+         WHERE last_error IS NOT NULL ORDER BY name COLLATE NOCASE, id",
+    )?;
+    let failing = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(FetchHealth { last_success, failing })
+}
 
 /// All feeds with their unread counts, sorted by title (case-insensitive).
 pub fn list_with_unread(conn: &Connection) -> Result<Vec<FeedSummary>, DbError> {
@@ -419,5 +438,31 @@ pub(crate) mod tests {
         .unwrap();
         let urls: Vec<_> = list_for_export(&c).unwrap().into_iter().map(|r| r.url).collect();
         assert_eq!(urls, vec!["https://t", "https://a", "https://b", "https://z"]);
+    }
+
+    #[test]
+    fn health_tracks_failures_and_last_success() {
+        let mut c = conn();
+        assert_eq!(health(&c).unwrap(), FetchHealth::default());
+        let a = subscribe(&mut c, &new_feed("https://a"), &[], 10).unwrap();
+        let b = subscribe(&mut c, &new_feed("https://b"), &[], 20).unwrap();
+        assert_eq!(health(&c).unwrap(), FetchHealth { last_success: Some(20), failing: vec![] });
+
+        // A failure is newer but does not count as an update, and is listed.
+        record_failure(&c, b, 30, "timeout").unwrap();
+        let h = health(&c).unwrap();
+        assert_eq!(h.last_success, Some(10));
+        assert_eq!(h.failing, vec![("Feed https://b".to_owned(), "timeout".to_owned())]);
+
+        // Recovery clears it.
+        record_not_modified(&c, b, 40).unwrap();
+        assert_eq!(health(&c).unwrap(), FetchHealth { last_success: Some(40), failing: vec![] });
+
+        // Only failing feeds: no last success.
+        record_failure(&c, a, 50, "x").unwrap();
+        record_failure(&c, b, 50, "y").unwrap();
+        let h = health(&c).unwrap();
+        assert_eq!(h.last_success, None);
+        assert_eq!(h.failing.len(), 2);
     }
 }

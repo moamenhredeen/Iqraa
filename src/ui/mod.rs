@@ -5,6 +5,7 @@ pub mod list;
 pub mod notice;
 mod overlay;
 pub mod picker;
+pub mod status_bar;
 pub mod style;
 pub mod title_bar;
 pub use overlay::picker_card;

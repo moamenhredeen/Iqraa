@@ -32,3 +32,41 @@ pub fn thin_scrollbar() -> scrollable::Scrollbar {
 pub fn text_alpha(theme: &Theme, alpha: f32) -> Color {
     Color { a: alpha, ..theme.extended_palette().background.base.text }
 }
+
+// Zed-style bars: title bar and status bar share one surface, a step away from
+// the content background (lighter in dark themes, darker in light ones), with a
+// 1 px border line toward the content.
+
+/// Shared background of the title bar and status bar.
+pub fn bar_surface(theme: &Theme) -> Color {
+    theme.extended_palette().background.weaker.color
+}
+
+/// The 1 px line between a bar and the content.
+pub fn bar_border(theme: &Theme) -> Color {
+    theme.extended_palette().background.strong.color
+}
+
+/// Hover background of buttons on a bar.
+pub fn bar_hover(theme: &Theme) -> Color {
+    theme.extended_palette().background.neutral.color
+}
+
+/// Muted text on a bar.
+pub fn bar_muted(theme: &Theme) -> Color {
+    text_alpha(theme, 0.55)
+}
+
+/// A bar surface container style.
+pub fn bar(theme: &Theme) -> iced::widget::container::Style {
+    iced::widget::container::Style::default().background(bar_surface(theme))
+}
+
+/// A 1 px horizontal border line in the bar border color.
+pub fn bar_rule<'a, M: 'a>() -> iced::Element<'a, M> {
+    iced::widget::container(iced::widget::space())
+        .width(iced::Fill)
+        .height(1)
+        .style(|t: &Theme| iced::widget::container::Style::default().background(bar_border(t)))
+        .into()
+}

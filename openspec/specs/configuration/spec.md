@@ -14,6 +14,7 @@ The application SHALL read its configuration from `config.toml` in the user's ro
 | `fetch.interval_minutes` | integer | 30 | 5 – 1440 |
 | `fetch.max_concurrent` | integer | 4 | 1 – 16 |
 | `ui.theme` | string | `"Dark"` | name of a built-in theme, case-insensitive (e.g. `"Dark"`, `"Light"`, `"Catppuccin Mocha"`, `"Tokyo Night"`) |
+| `ui.status_bar` | boolean | `true` | `true`, `false` |
 | `notifications.enabled` | boolean | `true` | `true`, `false` |
 | `keys` | table of chord → command id | see keybindings | see keybindings |
 
@@ -44,6 +45,14 @@ The application SHALL read its configuration from `config.toml` in the user's ro
 #### Scenario: Wrong type for notifications
 - **WHEN** the config sets `notifications.enabled = "no"`
 - **THEN** notifications stay enabled and the startup notice reports that `notifications.enabled` must be `true` or `false`
+
+#### Scenario: Status bar off
+- **WHEN** the config sets `ui.status_bar = false`
+- **THEN** the main window shows no status bar
+
+#### Scenario: Wrong type for status bar
+- **WHEN** the config sets `ui.status_bar = "off"`
+- **THEN** the status bar is shown and the startup notice reports that `ui.status_bar` must be `true` or `false`
 
 ### Requirement: Config is read at startup
 The configuration SHALL be read once at startup. Changes to the file SHALL take effect after the application restarts.

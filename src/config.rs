@@ -39,6 +39,8 @@ pub struct Config {
     pub theme: iced::Theme,
     /// Show a toast when a fetch cycle finds new articles.
     pub notifications: bool,
+    /// Show the status bar at the bottom of the main window.
+    pub status_bar: bool,
     /// `[keys]` entries (chord, command id) as written; validated by the keymap.
     pub keys: Vec<(String, String)>,
 }
@@ -50,6 +52,7 @@ impl Default for Config {
             max_concurrent: DEFAULT_MAX_CONCURRENT as usize,
             theme: iced::Theme::Dark,
             notifications: true,
+            status_bar: true,
             keys: Vec::new(),
         }
     }
@@ -114,6 +117,10 @@ pub fn parse(text: &str) -> (Config, Vec<ConfigProblem>) {
                 "theme" => match value.as_str().and_then(theme_by_name) {
                     Some(theme) => config.theme = theme,
                     None => problems.push(problem("ui.theme", format!("must be one of {}", theme_names()))),
+                },
+                "status_bar" => match value.as_bool() {
+                    Some(b) => config.status_bar = b,
+                    None => problems.push(problem("ui.status_bar", "must be true or false")),
                 },
                 other => problems.push(problem(format!("ui.{other}"), "unknown setting")),
             }),
@@ -194,7 +201,8 @@ pub fn default_template() -> String {
         CONCURRENT_RANGE.end()
     ));
     s.push_str("# [ui]\n## Color theme; switch it live with \"Switch theme\" in the command palette.\n");
-    s.push_str(&format!("## One of: {}\n# theme = \"Dark\"\n\n", theme_names()));
+    s.push_str(&format!("## One of: {}\n# theme = \"Dark\"\n", theme_names()));
+    s.push_str("## Show the status bar at the bottom of the window.\n# status_bar = true\n\n");
     s.push_str("# [notifications]\n## Show a toast when a fetch finds new articles.\n# enabled = true\n\n");
     s.push_str(
         "# [keys]\n\
@@ -359,6 +367,17 @@ mod tests {
         let (c, p) = parse("[notifications]\nenabled = \"no\"\n");
         assert!(c.notifications);
         assert_eq!(p, vec![problem("notifications.enabled", "must be true or false")]);
+    }
+
+    #[test]
+    fn status_bar_setting() {
+        assert!(parse("").0.status_bar);
+        let (c, p) = parse("[ui]\nstatus_bar = false\n");
+        assert!(!c.status_bar);
+        assert!(p.is_empty());
+        let (c, p) = parse("[ui]\nstatus_bar = \"off\"\n");
+        assert!(c.status_bar);
+        assert_eq!(p, vec![problem("ui.status_bar", "must be true or false")]);
     }
 
     #[test]

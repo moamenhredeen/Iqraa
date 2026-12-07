@@ -67,11 +67,15 @@ Feeds SHALL be checked in the background as soon as the dialog opens, sharing th
 - **THEN** the import proceeds with the selected feeds and the remaining checks are cancelled
 
 ### Requirement: Import selected feeds
-Confirming the review SHALL subscribe exactly the selected feeds, all together (all or nothing), keeping each feed's folder and site URL (`htmlUrl`). Newly imported feeds SHALL be fetched in the background right away. A notice SHALL then report how many feeds were imported. Cancelling the review SHALL change nothing.
+Confirming the review SHALL subscribe exactly the selected feeds, all together (all or nothing), keeping each feed's folder and site URL (`htmlUrl`). Newly imported feeds SHALL be fetched in the background right away. The status bar SHALL then report how many feeds were imported as a transient message (a notice when the status bar is hidden). Cancelling the review SHALL change nothing.
 
 #### Scenario: Import selection
 - **WHEN** 10 feeds are listed, 2 are unchecked and the user confirms
-- **THEN** 8 feeds are subscribed with their folders and a notice reports "8 feeds imported"
+- **THEN** 8 feeds are subscribed with their folders and the status bar shows "8 feeds imported"
+
+#### Scenario: Import result without status bar
+- **WHEN** `ui.status_bar` is `false` and an import adds 8 feeds
+- **THEN** a notice reports "8 feeds imported"
 
 #### Scenario: Folder kept
 - **WHEN** an imported feed was nested under "Tech" and "Rust" in the file
@@ -97,12 +101,12 @@ The `feeds.export-opml` command SHALL open an export dialog listing all subscrip
 - **THEN** the export cannot be confirmed
 
 ### Requirement: Export file format
-The written file SHALL be an OPML 2.0 document with head title "Iqraa feeds". Selected feeds with a folder SHALL be grouped under one outline per folder name, and selected feeds without one SHALL be direct children of `body`. Each feed outline SHALL have `type="rss"`, `text` and `title` set to the feed title (or URL when untitled), `xmlUrl`, and `htmlUrl` when the site URL is known. A notice SHALL confirm the number of exported feeds and the file. A write failure SHALL be reported in a notice.
+The written file SHALL be an OPML 2.0 document with head title "Iqraa feeds". Selected feeds with a folder SHALL be grouped under one outline per folder name, and selected feeds without one SHALL be direct children of `body`. Each feed outline SHALL have `type="rss"`, `text` and `title` set to the feed title (or URL when untitled), `xmlUrl`, and `htmlUrl` when the site URL is known. The status bar SHALL confirm the number of exported feeds as a transient message (a notice that also names the file when the status bar is hidden). A write failure SHALL be reported in a notice.
 
 #### Scenario: Export structure
 - **WHEN** the user exports 12 feeds, 5 of them in folder "Rust"
 - **THEN** the file contains one "Rust" outline with 5 feeds and 7 feeds directly under `body`
-- **AND** a notice confirms "Exported 12 feeds"
+- **AND** the status bar shows "Exported 12 feeds"
 
 #### Scenario: Round trip
 - **WHEN** the user exports all feeds, removes them, and imports the exported file with everything selected

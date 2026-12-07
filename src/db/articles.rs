@@ -74,6 +74,22 @@ pub fn unread_count(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("SELECT COUNT(*) FROM articles WHERE read = 0", [], |r| r.get(0))?)
 }
 
+/// Article and unread counts of one view: all feeds, or one feed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewCounts {
+    pub total: i64,
+    pub unread: i64,
+}
+
+pub fn view_counts(conn: &Connection, feed: Option<FeedId>) -> Result<ViewCounts, DbError> {
+    const SQL: &str = "SELECT COUNT(*), COALESCE(SUM(read = 0), 0) FROM articles";
+    let map = |r: &rusqlite::Row<'_>| Ok(ViewCounts { total: r.get(0)?, unread: r.get(1)? });
+    Ok(match feed {
+        None => conn.prepare_cached(SQL)?.query_row([], map)?,
+        Some(id) => conn.prepare_cached(&format!("{SQL} WHERE feed_id = ?1"))?.query_row(params![id.0], map)?,
+    })
+}
+
 pub fn set_read(conn: &Connection, id: ArticleId, read: bool) -> Result<(), DbError> {
     conn.execute("UPDATE articles SET read = ?2 WHERE id = ?1", params![id.0, read])?;
     Ok(())
@@ -176,5 +192,20 @@ mod tests {
         let row = list_newest(&c, LIST_LIMIT, None).unwrap().remove(0);
         set_read(&c, row.id, true).unwrap();
         assert_eq!(unread_count(&c).unwrap(), 2);
+    }
+
+    #[test]
+    fn view_counts_per_view() {
+        let mut c = conn();
+        let a = feeds::subscribe(&mut c, &new_feed("https://a"), &[article("1", Some(1)), article("2", Some(2))], 0)
+            .unwrap();
+        feeds::subscribe(&mut c, &new_feed("https://b"), &[article("3", Some(3))], 0).unwrap();
+        assert_eq!(view_counts(&c, None).unwrap(), ViewCounts { total: 3, unread: 3 });
+        assert_eq!(view_counts(&c, Some(a)).unwrap(), ViewCounts { total: 2, unread: 2 });
+        let row = list_newest(&c, LIST_LIMIT, Some(a)).unwrap().remove(0);
+        set_read(&c, row.id, true).unwrap();
+        assert_eq!(view_counts(&c, Some(a)).unwrap(), ViewCounts { total: 2, unread: 1 });
+        assert_eq!(view_counts(&c, None).unwrap(), ViewCounts { total: 3, unread: 2 });
+        assert_eq!(view_counts(&c, Some(FeedId(999))).unwrap(), ViewCounts::default());
     }
 }
