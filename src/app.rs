@@ -9,11 +9,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{operation, stack};
+use iced::widget::{column, operation, stack};
 use iced::{Element, Event, Size, Subscription, Task, Theme, event, time, window};
 
 use crate::commands::{COMMANDS, Command};
-use crate::config::{self, Config, ConfigProblem, ThemeChoice};
+use crate::config::{self, Config, ConfigProblem};
 use crate::db::{Db, articles, feeds};
 use crate::fetch::discover::{self, Checked};
 use crate::fetch::{self, FetchReport, Fetcher};
@@ -23,11 +23,13 @@ use crate::shell::notify::{self, CycleId, Cycles};
 use crate::shell::{self, ShellEvent, tray::Tray};
 use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
-use crate::ui::list::{self, FilterHeader, HEADER_HEIGHT, ROW_HEIGHT};
+use crate::ui::list::{self, ROW_HEIGHT};
+use crate::ui::title_bar;
 use crate::ui::notice;
 use crate::ui::picker::{self, Picker, PickerItem, PickerMsg};
 
 const INITIAL_SIZE: Size = Size::new(960.0, 640.0);
+const MIN_SIZE: Size = Size::new(480.0, 320.0);
 const TICK: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,16 @@ pub enum Message {
     WindowClosed(window::Id),
     WindowResized(Size),
     WindowFocused(bool),
+    MaximizedChanged(bool),
+    TitleBarPressed,
+    TitleBarMoved(iced::Point),
+    TitleBarReleased,
+    TitleBarExited,
+    ToggleMaximize,
+    MinimizeWindow,
+    CloseWindow,
+    ShowSystemMenu,
+    ResizeWindow(window::Direction),
     ShowWindow,
     ListScrolled(f32),
 
@@ -57,6 +69,8 @@ pub enum Message {
     Escape,
     Run(Command),
     Clicked(ArticleId),
+    RowHovered(ArticleId),
+    RowUnhovered(ArticleId),
     DoubleClicked(ArticleId),
     ReadSaved { id: ArticleId, previous: bool, result: Result<(), String> },
 
@@ -68,6 +82,7 @@ pub enum Message {
     Palette(PickerMsg),
     FeedsListed(Result<Vec<FeedSummary>, String>),
     FeedPicker(PickerMsg),
+    ThemePicker(PickerMsg),
 }
 
 #[derive(Debug)]
@@ -76,6 +91,7 @@ enum Overlay {
     Confirm(PendingAction),
     Palette(Picker<Command>),
     FeedPicker(Picker<FeedSummary>),
+    ThemePicker(Picker<Theme>),
     ConfigNotice(Vec<ConfigProblem>),
 }
 
@@ -89,7 +105,9 @@ pub struct App {
     db: Db,
     fetcher: Fetcher,
     keymap: Keymap,
-    theme: ThemeChoice,
+    theme: Theme,
+    /// Theme before the theme picker opened (restored on cancel).
+    theme_before: Option<Theme>,
     fetch_interval_secs: i64,
     notifications: bool,
     /// Keeps the tray icon alive (None on platforms without a tray).
@@ -97,11 +115,15 @@ pub struct App {
     window: Option<window::Id>,
     /// Whether the main window has keyboard focus (suppresses toasts).
     focused: bool,
+    maximized: bool,
+    /// Title bar press: `Some(None)` pressed, `Some(Some(p))` pressed with first pointer position.
+    title_press: Option<Option<iced::Point>>,
     cycles: Cycles,
     unread_total: i64,
     articles: Vec<ArticleRow>,
     feed_count: i64,
     selected: Option<ArticleId>,
+    hovered: Option<ArticleId>,
     filter: Option<FeedFilter>,
     in_flight: HashSet<FeedId>,
     overlay: Option<Overlay>,
@@ -147,18 +169,22 @@ impl App {
             db,
             fetcher,
             keymap,
-            theme: config.theme,
+            theme: config.theme.clone(),
+            theme_before: None,
             fetch_interval_secs: config.fetch_interval.as_secs() as i64,
             notifications: config.notifications,
             // Created here: boot runs on the main thread inside the event loop.
             tray: Tray::create(),
             window: None,
             focused: false,
+            maximized: false,
+            title_press: None,
             cycles: Cycles::default(),
             unread_total: 0,
             articles: Vec::new(),
             feed_count: 0,
             selected: None,
+            hovered: None,
             filter: None,
             in_flight: HashSet::new(),
             overlay: (!problems.is_empty()).then_some(Overlay::ConfigNotice(problems)),
@@ -180,10 +206,11 @@ impl App {
     }
 
     pub fn theme(&self, _window: window::Id) -> Theme {
-        match self.theme {
-            ThemeChoice::Dark => Theme::Dark,
-            ThemeChoice::Light => Theme::Light,
-        }
+        self.current_theme()
+    }
+
+    fn current_theme(&self) -> Theme {
+        self.theme.clone()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -261,8 +288,7 @@ impl App {
     fn scroll_into_view(&mut self, index: usize) -> Task<Message> {
         let top = index as f32 * ROW_HEIGHT;
         let bottom = top + ROW_HEIGHT;
-        let header = if self.filter.is_some() { HEADER_HEIGHT } else { 0.0 };
-        let viewport = self.window_height - header;
+        let viewport = self.window_height - title_bar::HEIGHT;
         let target = if top < self.scroll_y {
             top
         } else if bottom > self.scroll_y + viewport {
@@ -393,11 +419,28 @@ impl App {
                     .iter()
                     .map(|c| PickerItem {
                         label: c.title.to_owned(),
-                        detail: self.keymap.display_for(c.command),
+                        keys: self.keymap.chords_for(c.command),
+                        detail: String::new(),
                         value: c.command,
                     })
                     .collect();
                 self.overlay = Some(Overlay::Palette(Picker::new(items)));
+                operation::focus(picker::INPUT_ID)
+            }
+            Command::UiSwitchTheme => {
+                // Current theme first, then the others in their usual order.
+                let current = self.theme.clone();
+                let items = std::iter::once(current.clone())
+                    .chain(Theme::ALL.iter().filter(|t| **t != current).cloned())
+                    .map(|t| PickerItem {
+                        label: t.to_string(),
+                        keys: Vec::new(),
+                        detail: if t == current { "current".into() } else { String::new() },
+                        value: t,
+                    })
+                    .collect();
+                self.theme_before = Some(current);
+                self.overlay = Some(Overlay::ThemePicker(Picker::new(items)));
                 operation::focus(picker::INPUT_ID)
             }
             Command::AppOpenConfig => {
@@ -429,6 +472,7 @@ impl App {
         match self.overlay.as_ref()? {
             Overlay::Palette(_) => picker_msg().map(Message::Palette),
             Overlay::FeedPicker(_) => picker_msg().map(Message::FeedPicker),
+            Overlay::ThemePicker(_) => picker_msg().map(Message::ThemePicker),
             Overlay::ConfigNotice(_) => None,
             Overlay::Confirm(_) if enter => Some(Message::ConfirmAccept),
             Overlay::Confirm(_) => None,
@@ -464,19 +508,58 @@ impl App {
                 // filter, selection and list stay for the next window.
                 self.window = None;
                 self.focused = false;
-                self.overlay = None;
+                self.close_overlay();
                 Task::none()
             }
             Message::WindowClosed(_) => Task::none(),
             Message::WindowResized(size) => {
                 self.window_height = size.height;
-                Task::none()
+                // Maximize, restore, snap and Win+arrows all resize: refresh the state.
+                match self.window {
+                    Some(id) => window::is_maximized(id).map(Message::MaximizedChanged),
+                    None => Task::none(),
+                }
             }
             Message::WindowFocused(focused) => {
                 self.focused = focused;
                 Task::none()
             }
             Message::ShowWindow => self.show_window(),
+
+            Message::MaximizedChanged(maximized) => {
+                self.maximized = maximized;
+                Task::none()
+            }
+            // Drag starts only after the pointer moved a few pixels with the button
+            // held: starting the OS move loop on press would swallow double-clicks.
+            Message::TitleBarPressed => {
+                self.title_press = Some(None);
+                Task::none()
+            }
+            Message::TitleBarMoved(p) => match self.title_press {
+                Some(None) => {
+                    self.title_press = Some(Some(p));
+                    Task::none()
+                }
+                Some(Some(origin)) if origin.distance(p) >= DRAG_THRESHOLD => self.start_window_drag(),
+                _ => Task::none(),
+            },
+            Message::TitleBarExited if self.title_press.is_some() => self.start_window_drag(),
+            Message::TitleBarReleased | Message::TitleBarExited => {
+                self.title_press = None;
+                Task::none()
+            }
+            Message::ToggleMaximize => self.window.map_or_else(Task::none, window::toggle_maximize),
+            Message::MinimizeWindow => {
+                self.window.map_or_else(Task::none, |id| window::minimize(id, true))
+            }
+            // Same path as the OS close button: WindowClosed decides tray vs exit.
+            Message::CloseWindow => self.window.map_or_else(Task::none, window::close),
+            Message::ShowSystemMenu => self.window.map_or_else(Task::none, window::show_system_menu),
+            Message::ResizeWindow(direction) => match self.window {
+                Some(id) if !self.maximized => window::drag_resize(id, direction),
+                _ => Task::none(),
+            },
             Message::ListScrolled(y) => {
                 self.scroll_y = y;
                 Task::none()
@@ -542,7 +625,8 @@ impl App {
                 }
             }
             Message::Escape => {
-                if self.overlay.take().is_some() {
+                if self.overlay.is_some() {
+                    self.close_overlay();
                     return Task::none();
                 }
                 let escape = keymap::Chord {
@@ -554,12 +638,23 @@ impl App {
                 self.keymap.lookup(&escape).map_or_else(Task::none, |c| self.run(c))
             }
             Message::CloseOverlay => {
-                self.overlay = None;
+                self.close_overlay();
                 Task::none()
             }
             Message::Run(command) => self.run(command),
             Message::Clicked(id) => {
                 self.selected = Some(id);
+                Task::none()
+            }
+            Message::RowHovered(id) => {
+                self.hovered = Some(id);
+                Task::none()
+            }
+            // Only clear if no other row was entered in the meantime.
+            Message::RowUnhovered(id) => {
+                if self.hovered == Some(id) {
+                    self.hovered = None;
+                }
                 Task::none()
             }
             Message::DoubleClicked(id) => {
@@ -626,6 +721,7 @@ impl App {
                     .into_iter()
                     .map(|f| PickerItem {
                         label: f.title.clone(),
+                        keys: Vec::new(),
                         detail: if f.unread > 0 { format!("{} unread", f.unread) } else { String::new() },
                         value: f,
                     })
@@ -652,7 +748,43 @@ impl App {
                     }
                 }
             }
+            Message::ThemePicker(msg) => {
+                let Some(Overlay::ThemePicker(picker)) = &mut self.overlay else {
+                    return Task::none();
+                };
+                match picker_step(picker, msg) {
+                    PickerStep::Nothing => Task::none(),
+                    PickerStep::Task(task) => {
+                        // Live preview of the highlighted theme.
+                        if let Some(theme) = picker.selected().cloned() {
+                            self.theme = theme;
+                        }
+                        task
+                    }
+                    PickerStep::Chosen(theme) => {
+                        self.overlay = None;
+                        self.theme_before = None;
+                        self.theme = theme.clone();
+                        if let Err(e) = config::save_theme(&theme.to_string()) {
+                            tracing::warn!(error = %e, "could not save theme");
+                            self.overlay = Some(Overlay::ConfigNotice(vec![ConfigProblem {
+                                key: "ui.theme".into(),
+                                message: format!("{e}. The theme is used for this session only."),
+                            }]));
+                        }
+                        Task::none()
+                    }
+                }
+            }
         }
+    }
+
+    /// Closes any overlay; cancelling the theme picker restores the previous theme.
+    fn close_overlay(&mut self) {
+        if let Some(previous) = self.theme_before.take() {
+            self.theme = previous;
+        }
+        self.overlay = None;
     }
 
     fn update_add_feed(&mut self, msg: AddFeedMsg) -> Task<Message> {
@@ -783,33 +915,82 @@ impl App {
         } else {
             format!("No articles yet. {}", self.hint_for(Command::FeedsFetchAll, "fetch now"))
         };
-        let header = self.filter.as_ref().map(|f| {
-            let key = self.keymap.display_for(Command::ViewAllFeeds);
-            FilterHeader {
-                title: &f.title,
-                clear_hint: if key.is_empty() { String::new() } else { format!("{key}: all feeds") },
-            }
+        let bar = title_bar::view(
+            self.filter.as_ref().map(|f| f.title.as_str()),
+            self.maximized,
+            !self.in_flight.is_empty(),
+        );
+        let list = list::view(list::ListView {
+            articles: &self.articles,
+            selected: self.selected,
+            hovered: self.hovered,
+            show_feed: self.filter.is_none(),
+            empty_hint,
+            now,
         });
-        let main = list::view(&self.articles, self.selected, header, empty_hint, now);
 
-        let overlay: Element<'_, Message> = match &self.overlay {
-            None => return main,
-            Some(Overlay::AddFeed(state)) => add_feed::view(state),
-            Some(Overlay::Confirm(action)) => confirm::view(action),
-            Some(Overlay::Palette(p)) => {
-                crate::ui::overlay_card_top(picker::view(p, "Type a command\u{2026}", "No matching commands", Message::Palette))
-            }
-            Some(Overlay::FeedPicker(p)) => {
-                crate::ui::overlay_card_top(picker::view(p, "Go to feed\u{2026}", "No feeds", Message::FeedPicker))
-            }
-            Some(Overlay::ConfigNotice(problems)) => notice::view(problems, config_path_display()),
+        // Overlays cover only the content below the bar, so window buttons stay usable.
+        let content: Element<'_, Message> = match self.overlay_view() {
+            Some(overlay) => stack![list, overlay].into(),
+            None => list,
         };
-        stack![main, overlay].into()
+        let window_body = column![bar, content];
+        if self.maximized {
+            window_body.into()
+        } else {
+            stack![window_body, title_bar::resize_zones()].into()
+        }
+    }
+
+    fn overlay_view(&self) -> Option<Element<'_, Message>> {
+        // Match highlights use the theme's accent color.
+        let accent = self.current_theme().extended_palette().primary.base.color;
+        Some(match self.overlay.as_ref()? {
+            Overlay::AddFeed(state) => add_feed::view(state),
+            Overlay::Confirm(action) => confirm::view(action),
+            Overlay::Palette(p) => crate::ui::picker_card(picker::view(
+                p,
+                "Type a command\u{2026}",
+                "No matching commands",
+                accent,
+                Message::Palette,
+            )),
+            Overlay::FeedPicker(p) => {
+                crate::ui::picker_card(picker::view(p, "Go to feed\u{2026}", "No feeds", accent, Message::FeedPicker))
+            }
+            Overlay::ThemePicker(p) => {
+                crate::ui::picker_card(picker::view(p, "Select theme\u{2026}", "No matching themes", accent, Message::ThemePicker))
+            }
+            Overlay::ConfigNotice(problems) => notice::view(problems, config_path_display()),
+        })
+    }
+
+    /// Hands the pointer to the OS move loop (snapping, multi-monitor, DPI).
+    fn start_window_drag(&mut self) -> Task<Message> {
+        self.title_press = None;
+        self.window.map_or_else(Task::none, window::drag)
     }
 }
 
+/// Pointer travel (px) with the button held before a title bar drag starts.
+const DRAG_THRESHOLD: f32 = 4.0;
+
 fn window_settings() -> window::Settings {
-    window::Settings { size: INITIAL_SIZE, icon: shell::window_icon(), ..Default::default() }
+    window::Settings {
+        size: INITIAL_SIZE,
+        icon: shell::window_icon(),
+        // Below this the title bar and list columns would overlap.
+        min_size: Some(MIN_SIZE),
+        // Frameless: the app draws its own title bar.
+        decorations: false,
+        #[cfg(windows)]
+        platform_specific: window::settings::PlatformSpecific {
+            undecorated_shadow: true,
+            corner_preference: window::settings::platform::CornerPreference::Round,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn config_path_display() -> &'static str {

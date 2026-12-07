@@ -5,7 +5,7 @@
 //! collected and shown to the user at startup. The file is read once; changes
 //! apply after a restart.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use toml::{Table, Value};
@@ -17,17 +17,26 @@ pub const INTERVAL_RANGE: std::ops::RangeInclusive<i64> = 5..=1440;
 pub const DEFAULT_MAX_CONCURRENT: i64 = 4;
 pub const CONCURRENT_RANGE: std::ops::RangeInclusive<i64> = 1..=16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeChoice {
-    Dark,
-    Light,
+/// Normalizes a theme name for comparison: lowercase, no spaces/dashes/underscores.
+fn theme_key(name: &str) -> String {
+    name.chars().filter(|c| !matches!(c, ' ' | '-' | '_')).flat_map(char::to_lowercase).collect()
+}
+
+/// A built-in theme by display name ("Catppuccin Mocha", "tokyonight", "light").
+pub fn theme_by_name(name: &str) -> Option<iced::Theme> {
+    let key = theme_key(name);
+    iced::Theme::ALL.iter().find(|t| theme_key(&t.to_string()) == key).cloned()
+}
+
+fn theme_names() -> String {
+    iced::Theme::ALL.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub fetch_interval: Duration,
     pub max_concurrent: usize,
-    pub theme: ThemeChoice,
+    pub theme: iced::Theme,
     /// Show a toast when a fetch cycle finds new articles.
     pub notifications: bool,
     /// `[keys]` entries (chord, command id) as written; validated by the keymap.
@@ -39,7 +48,7 @@ impl Default for Config {
         Self {
             fetch_interval: Duration::from_secs(DEFAULT_INTERVAL_MINUTES as u64 * 60),
             max_concurrent: DEFAULT_MAX_CONCURRENT as usize,
-            theme: ThemeChoice::Dark,
+            theme: iced::Theme::Dark,
             notifications: true,
             keys: Vec::new(),
         }
@@ -102,10 +111,9 @@ pub fn parse(text: &str) -> (Config, Vec<ConfigProblem>) {
                 other => problems.push(problem(format!("fetch.{other}"), "unknown setting")),
             }),
             "ui" => with_table(section, value, &mut problems, |key, value, problems| match key {
-                "theme" => match value.as_str() {
-                    Some("dark") => config.theme = ThemeChoice::Dark,
-                    Some("light") => config.theme = ThemeChoice::Light,
-                    _ => problems.push(problem("ui.theme", "must be \"dark\" or \"light\"")),
+                "theme" => match value.as_str().and_then(theme_by_name) {
+                    Some(theme) => config.theme = theme,
+                    None => problems.push(problem("ui.theme", format!("must be one of {}", theme_names()))),
                 },
                 other => problems.push(problem(format!("ui.{other}"), "unknown setting")),
             }),
@@ -185,7 +193,8 @@ pub fn default_template() -> String {
         CONCURRENT_RANGE.start(),
         CONCURRENT_RANGE.end()
     ));
-    s.push_str("# [ui]\n## \"dark\" or \"light\".\n# theme = \"dark\"\n\n");
+    s.push_str("# [ui]\n## Color theme; switch it live with \"Switch theme\" in the command palette.\n");
+    s.push_str(&format!("## One of: {}\n# theme = \"Dark\"\n\n", theme_names()));
     s.push_str("# [notifications]\n## Show a toast when a fetch finds new articles.\n# enabled = true\n\n");
     s.push_str(
         "# [keys]\n\
@@ -205,6 +214,46 @@ pub fn default_template() -> String {
         }
     }
     s
+}
+
+/// Sets `ui.theme` in the config file, keeping every other line (comments,
+/// formatting, other settings). Creates the file from the template if missing.
+/// Leaves the file untouched and returns an error if it is not valid TOML.
+pub fn save_theme(name: &str) -> Result<PathBuf, String> {
+    let path = path().ok_or("no config directory")?;
+    save_theme_at(&path, name)?;
+    Ok(path)
+}
+
+fn save_theme_at(path: &Path, name: &str) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_template(),
+        Err(e) => return Err(format!("cannot read config.toml: {e}")),
+    };
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("config.toml is not valid TOML, theme not saved: {e}"))?;
+    let output = match doc.get("ui") {
+        // No [ui] yet: append it as text, so the file stays byte-for-byte the same
+        // above it (toml_edit would move comment-only content below a new table).
+        None => {
+            let mut out = text;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("\n[ui]\ntheme = {}\n", toml_edit::value(name)));
+            out
+        }
+        Some(item) if item.is_table_like() => {
+            doc["ui"]["theme"] = toml_edit::value(name);
+            doc.to_string()
+        }
+        Some(_) => return Err("config.toml: `ui` is not a table, theme not saved".into()),
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, output).map_err(|e| format!("cannot write config.toml: {e}"))
 }
 
 /// Opens the config file in the default application, creating it from the
@@ -241,7 +290,7 @@ mod tests {
         assert!(p.is_empty());
         assert_eq!(c.fetch_interval, Duration::from_secs(3600));
         assert_eq!(c.max_concurrent, 4);
-        assert_eq!(c.theme, ThemeChoice::Dark);
+        assert_eq!(c.theme, iced::Theme::Dark);
     }
 
     #[test]
@@ -251,7 +300,7 @@ mod tests {
         );
         assert!(p.is_empty(), "{p:?}");
         assert_eq!(c.max_concurrent, 2);
-        assert_eq!(c.theme, ThemeChoice::Light);
+        assert_eq!(c.theme, iced::Theme::Light);
         assert_eq!(c.keys, vec![("o".into(), "article.open".into())]);
     }
 
@@ -281,6 +330,24 @@ mod tests {
         let keys: Vec<_> = p.iter().map(|p| p.key.as_str()).collect();
         // tables iterate in key order
         assert_eq!(keys, vec!["colour", "fetch.interval_minutes", "keys.\"x\"", "ui.font", "ui.theme"]);
+    }
+
+    #[test]
+    fn theme_names_are_case_and_space_insensitive() {
+        for (name, expected) in [
+            ("catppuccin mocha", iced::Theme::CatppuccinMocha),
+            ("Tokyo Night", iced::Theme::TokyoNight),
+            ("tokyonight", iced::Theme::TokyoNight),
+            ("light", iced::Theme::Light),
+        ] {
+            let (c, p) = parse(&format!("[ui]\ntheme = \"{name}\"\n"));
+            assert!(p.is_empty(), "{name}: {p:?}");
+            assert_eq!(c.theme, expected, "{name}");
+        }
+        let (c, p) = parse("[ui]\ntheme = \"Pink\"\n");
+        assert_eq!(c.theme, iced::Theme::Dark);
+        assert_eq!(p[0].key, "ui.theme");
+        assert!(p[0].message.contains("\"Catppuccin Mocha\""), "{}", p[0].message);
     }
 
     #[test]
@@ -319,5 +386,50 @@ mod tests {
         let (from_template, kp) = keymap::Keymap::build(&c.keys);
         assert!(kp.is_empty(), "{kp:?}");
         assert!(from_template.same_bindings(&keymap::Keymap::build(&[]).0));
+    }
+
+    fn temp_config(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("iqraa-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn save_theme_keeps_other_content() {
+        let path = temp_config("keep");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# my notes\n[fetch]\ninterval_minutes = 60 # hourly\n").unwrap();
+        save_theme_at(&path, "Tokyo Night").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my notes"));
+        assert!(text.contains("interval_minutes = 60 # hourly"));
+        let (c, p) = parse(&text);
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(c.theme, iced::Theme::TokyoNight);
+        assert_eq!(c.fetch_interval, Duration::from_secs(3600));
+        // updating again replaces the value
+        save_theme_at(&path, "Nord").unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).0.theme, iced::Theme::Nord);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_theme_creates_file_from_template() {
+        let path = temp_config("create");
+        save_theme_at(&path, "Light").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("## Iqraa configuration."));
+        assert_eq!(parse(&text), (Config { theme: iced::Theme::Light, ..Config::default() }, vec![]));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_theme_leaves_invalid_file_untouched() {
+        let path = temp_config("invalid");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[fetch\nbroken").unwrap();
+        assert!(save_theme_at(&path, "Light").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[fetch\nbroken");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

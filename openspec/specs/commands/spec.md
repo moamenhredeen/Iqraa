@@ -23,6 +23,7 @@ Every user action SHALL be available as a command with a stable id and a human-r
 | `view.all-feeds` | Show all feeds |
 | `feeds.fetch-all` | Fetch all feeds now |
 | `palette.open` | Command palette |
+| `ui.switch-theme` | Switch theme |
 | `app.open-config` | Open config file |
 | `app.quit` | Quit |
 

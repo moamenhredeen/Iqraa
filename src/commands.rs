@@ -18,6 +18,7 @@ pub enum Command {
     ViewAllFeeds,
     FeedsFetchAll,
     PaletteOpen,
+    UiSwitchTheme,
     AppOpenConfig,
     AppQuit,
 }
@@ -46,6 +47,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FeedRemove, "feed.remove", "Remove feed"),
     info(Command::FeedsFetchAll, "feeds.fetch-all", "Fetch all feeds now"),
     info(Command::PaletteOpen, "palette.open", "Command palette"),
+    info(Command::UiSwitchTheme, "ui.switch-theme", "Switch theme"),
     info(Command::AppOpenConfig, "app.open-config", "Open config file"),
     info(Command::AppQuit, "app.quit", "Quit"),
 ];
@@ -89,6 +91,7 @@ mod tests {
             Command::ViewAllFeeds,
             Command::FeedsFetchAll,
             Command::PaletteOpen,
+            Command::UiSwitchTheme,
             Command::AppOpenConfig,
             Command::AppQuit,
         ];
@@ -106,6 +109,7 @@ mod tests {
                 | Command::ViewAllFeeds
                 | Command::FeedsFetchAll
                 | Command::PaletteOpen
+                | Command::UiSwitchTheme
                 | Command::AppOpenConfig
                 | Command::AppQuit => {}
             }

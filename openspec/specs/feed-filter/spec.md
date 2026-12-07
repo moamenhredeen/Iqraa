@@ -22,12 +22,12 @@ Lets the user narrow the article list to a single feed by picking it from a fuzz
 - **THEN** the picker shows "No feeds" and Enter does nothing
 
 ### Requirement: Filter the list to one feed
-Choosing a feed in the picker SHALL show only that feed's articles in the article list (same ordering and limit as the unfiltered list), clear the selection, and show an indicator with the feed title above the list. The filter SHALL stay active while new articles arrive and SHALL reset when the application restarts.
+Choosing a feed in the picker SHALL show only that feed's articles in the article list (same ordering and limit as the unfiltered list), clear the selection, and show the feed title in the title bar as the filter indicator. The filter SHALL stay active while new articles arrive and SHALL reset when the application restarts.
 
 #### Scenario: Choose a feed
 - **WHEN** the user chooses "Rust Blog" in the picker
 - **THEN** the list shows only Rust Blog articles
-- **AND** an indicator above the list shows "Rust Blog"
+- **AND** the title bar shows "Rust Blog" as the active filter
 
 #### Scenario: New articles while filtered
 - **WHEN** the list is filtered to one feed and a fetch adds articles to another feed
@@ -35,7 +35,7 @@ Choosing a feed in the picker SHALL show only that feed's articles in the articl
 
 #### Scenario: Unfiltered view has no indicator
 - **WHEN** no filter is active
-- **THEN** no indicator is shown and the list fills the window
+- **THEN** the title bar shows no feed title and the list fills the area below the title bar
 
 ### Requirement: Clear the filter
 `view.all-feeds` SHALL clear the filter and show articles from all feeds again. If the filtered feed is removed, the filter SHALL be cleared automatically.

@@ -23,13 +23,6 @@ On startup the application SHALL create its data directory (`%LOCALAPPDATA%\iqra
 - **WHEN** the data directory or database cannot be created or opened
 - **THEN** the application reports the error and exits without corrupting existing data
 
-### Requirement: Closing the main window exits the application
-While no tray integration exists, closing the main window SHALL exit the application.
-
-#### Scenario: Close window
-- **WHEN** the user closes the main window
-- **THEN** the application process exits
-
 ### Requirement: Single modal overlay
 The application SHALL show at most one overlay view at a time above the article list. While an overlay is open, keyboard input SHALL go to the overlay and not to the article list.
 
@@ -52,3 +45,21 @@ Pressing Escape while an overlay is open SHALL close it without applying its pen
 #### Scenario: Late result after cancel
 - **WHEN** an overlay started a background operation and the user closed the overlay before it finished
 - **THEN** the operation's result is discarded and no overlay reopens
+
+### Requirement: Closing the main window
+On Windows, closing the main window SHALL keep the application running in the system tray (see `system-tray`). On platforms without tray integration, closing the main window SHALL exit the application.
+
+#### Scenario: Close on Windows
+- **WHEN** the user closes the main window on Windows
+- **THEN** the application keeps running in the tray
+
+#### Scenario: Close elsewhere
+- **WHEN** the user closes the main window on a platform without tray integration
+- **THEN** the application process exits
+
+### Requirement: Minimum window size
+The main window SHALL NOT be resizable below 480 × 320 px, so the title bar and list columns never overlap.
+
+#### Scenario: Resize too small
+- **WHEN** the user drags the window edge to make it narrower than 480 px
+- **THEN** the window stops shrinking at 480 px

@@ -231,14 +231,14 @@ impl Keymap {
         self.map.get(chord).copied()
     }
 
+    /// Display strings of all chords bound to `command`, e.g. `["j", "Down"]`.
+    pub fn chords_for(&self, command: Command) -> Vec<String> {
+        self.order.iter().filter(|c| self.map.get(*c) == Some(&command)).map(Chord::display).collect()
+    }
+
     /// All chords bound to `command`, e.g. `"j / Down"`.
     pub fn display_for(&self, command: Command) -> String {
-        self.order
-            .iter()
-            .filter(|c| self.map.get(*c) == Some(&command))
-            .map(Chord::display)
-            .collect::<Vec<_>>()
-            .join(" / ")
+        self.chords_for(command).join(" / ")
     }
 }
 
@@ -278,6 +278,7 @@ mod tests {
         assert_eq!(km.lookup(&parse_chord("j").unwrap()), Some(Command::ArticleNext));
         assert_eq!(km.lookup(&parse_chord("ctrl+p").unwrap()), Some(Command::PaletteOpen));
         assert_eq!(km.display_for(Command::ArticleNext), "j / Down");
+        assert_eq!(km.chords_for(Command::ArticleNext), vec!["j".to_string(), "Down".to_string()]);
         assert_eq!(km.display_for(Command::AppOpenConfig), "");
     }
 

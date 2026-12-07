@@ -1,106 +1,106 @@
 //! The article list: rows, empty state, and relative time formatting.
 
 use iced::widget::{column, container, mouse_area, row, scrollable, text};
-use iced::{Element, Fill, Length, Theme};
+use iced::{Border, Color, Element, Fill, Length, Theme};
 
+use super::style;
 use crate::app::Message;
 use crate::model::{ArticleId, ArticleRow};
 
 /// Fixed row height, used to scroll the selection into view.
 pub const ROW_HEIGHT: f32 = 30.0;
-/// Height of the feed filter indicator shown above the list.
-pub const HEADER_HEIGHT: f32 = 30.0;
 pub const LIST_ID: &str = "article-list";
 
-/// The feed filter indicator: filtered feed title and how to clear it.
-pub struct FilterHeader<'a> {
-    pub title: &'a str,
-    pub clear_hint: String,
+/// Rows are inset from the window edges by this much; the gap on the right
+/// holds the thin overlay scrollbar. Together with `ROW_PADDING`, row text
+/// starts where the title bar chip's text starts.
+pub const ROW_INSET: f32 = 8.0;
+const ROW_PADDING: f32 = 10.0;
+/// Width of the date column.
+const AGE_WIDTH: f32 = 76.0;
+const FEED_WIDTH: f32 = 160.0;
+
+/// What the list needs to know besides the articles.
+pub struct ListView<'a> {
+    pub articles: &'a [ArticleRow],
+    pub selected: Option<ArticleId>,
+    pub hovered: Option<ArticleId>,
+    /// False while a feed filter is active (every row would repeat the feed).
+    pub show_feed: bool,
+    pub empty_hint: String,
+    pub now: i64,
 }
 
-pub fn view<'a>(
-    articles: &'a [ArticleRow],
-    selected: Option<ArticleId>,
-    header: Option<FilterHeader<'a>>,
-    empty_hint: String,
-    now: i64,
-) -> Element<'a, Message> {
-    let body: Element<'a, Message> = if articles.is_empty() {
-        container(text(empty_hint).style(text::secondary)).center(Fill).into()
-    } else {
-        let rows = articles.iter().map(|a| row_view(a, Some(a.id) == selected, now));
-        scrollable(column(rows).width(Fill))
-            .id(LIST_ID)
-            .height(Fill)
-            .on_scroll(|viewport| Message::ListScrolled(viewport.absolute_offset().y))
-            .into()
-    };
-
-    match header {
-        None => body,
-        Some(h) => {
-            let bar = container(
-                row![
-                    text("Feed:").style(text::secondary),
-                    text(h.title).wrapping(text::Wrapping::None),
-                    iced::widget::space().width(Fill),
-                    text(h.clear_hint).size(12).style(text::secondary),
-                ]
-                .spacing(8)
-                .align_y(iced::Center),
-            )
-            .height(HEADER_HEIGHT)
-            .width(Fill)
-            .padding([0, 12])
-            .align_y(iced::Center)
-            .style(|theme: &Theme| {
-                container::Style::default().background(theme.extended_palette().background.weak.color)
-            });
-            column![bar, body].into()
-        }
+/// The article list (the filter indicator lives in the title bar).
+pub fn view(list: ListView<'_>) -> Element<'_, Message> {
+    if list.articles.is_empty() {
+        return container(text(list.empty_hint).style(text::secondary)).center(Fill).into();
     }
+    let rows = list.articles.iter().map(|a| {
+        row_view(a, Some(a.id) == list.selected, Some(a.id) == list.hovered, list.show_feed, list.now)
+    });
+    scrollable(column(rows).width(Fill).padding([0.0, ROW_INSET]))
+        .id(LIST_ID)
+        .height(Fill)
+        .direction(scrollable::Direction::Vertical(style::thin_scrollbar()))
+        .style(style::scrollbar)
+        .on_scroll(|viewport| Message::ListScrolled(viewport.absolute_offset().y))
+        .into()
 }
 
-fn row_view(article: &ArticleRow, selected: bool, now: i64) -> Element<'_, Message> {
-    let marker = text(if article.read { " " } else { "\u{25CF}" }).width(16).style(text::primary);
-    let feed = text(&article.feed_title).width(160).wrapping(text::Wrapping::None);
-    let title = container(text(&article.title).wrapping(text::Wrapping::None)).width(Fill).clip(true);
-    let age = text(relative_time(now, article.sort_time)).width(56).align_x(iced::Right);
+fn row_view(article: &ArticleRow, selected: bool, hovered: bool, show_feed: bool, now: i64) -> Element<'_, Message> {
+    let read = article.read;
+    // Secondary text (feed, date): smaller and muted, more so when read.
+    let secondary = move |t: &Theme| text::Style { color: Some(style::text_alpha(t, if read { 0.4 } else { 0.55 })) };
 
-    let line = row![
-        marker,
-        container(dimmed(feed, article.read)).clip(true),
-        title,
-        dimmed(age, article.read)
-    ]
-        .spacing(12)
-        .align_y(iced::Center);
+    let marker = text(if read { "" } else { "\u{25CF}" }).size(9).width(14).style(text::primary);
+    let title = container(text(&article.title).size(14).wrapping(text::Wrapping::None).style(move |t: &Theme| {
+        text::Style { color: Some(style::text_alpha(t, if read { 0.5 } else { 1.0 })) }
+    }))
+    .width(Fill)
+    .clip(true);
+    // Wide enough for the longest format ("Sep 2025"); never wraps into the next row.
+    let age = text(relative_time(now, article.sort_time))
+        .size(13)
+        .width(AGE_WIDTH)
+        .align_x(iced::Right)
+        .wrapping(text::Wrapping::None)
+        .style(secondary);
+
+    let mut line = row![marker].spacing(12).height(Fill).align_y(iced::Center);
+    if show_feed {
+        let feed = text(&article.feed_title).size(13).wrapping(text::Wrapping::None).style(secondary);
+        line = line.push(container(feed).width(FEED_WIDTH).clip(true));
+    }
+    let line = line.push(title).push(age);
 
     let id = article.id;
     let cell = container(line)
         .height(Length::Fixed(ROW_HEIGHT))
         .width(Fill)
-        .padding([0, 12])
-        .align_y(iced::Center)
+        .padding([0.0, ROW_PADDING])
         .style(move |theme: &Theme| {
-            if selected {
-                let p = theme.extended_palette();
-                container::Style::default()
-                    .background(p.background.strong.color)
-                    .color(p.background.strong.text)
+            let weak = theme.extended_palette().background.weak.color;
+            let background = if selected {
+                Some(weak)
+            } else if hovered {
+                Some(Color { a: 0.5, ..weak })
             } else {
-                container::Style::default()
+                None
+            };
+            container::Style {
+                background: background.map(Into::into),
+                border: Border { radius: 6.0.into(), ..Border::default() },
+                ..container::Style::default()
             }
         });
 
     mouse_area(cell)
         .on_press(Message::Clicked(id))
         .on_double_click(Message::DoubleClicked(id))
+        .on_enter(Message::RowHovered(id))
+        .on_exit(Message::RowUnhovered(id))
         .into()
-}
-
-fn dimmed(t: text::Text<'_>, read: bool) -> text::Text<'_> {
-    if read { t.style(text::secondary) } else { t }
 }
 
 /// Compact age of `t` relative to `now` (Unix seconds): `now`, `5m`, `3h`,
