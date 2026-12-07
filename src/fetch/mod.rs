@@ -248,6 +248,13 @@ impl Fetcher {
         &self.client
     }
 
+    /// Checks that `url` serves a feed (OPML import review). Shares the fetch
+    /// concurrency limit with scheduled fetches.
+    pub async fn check(self, url: String) -> Result<(), discover::CheckError> {
+        let _permit = self.limit.acquire().await.expect("semaphore is never closed");
+        discover::check_feed(&self.client, &url).await.map(|_| ())
+    }
+
     /// Fetches one feed and records the outcome on it. Never fails: errors are
     /// stored on the feed and returned in the report.
     pub async fn fetch_and_store(self, feed: FeedToFetch) -> FetchReport {
@@ -446,7 +453,7 @@ mod tests {
         let urls = urls.to_vec();
         db.call(move |c| {
             for url in &urls {
-                feeds::subscribe(c, &feeds::NewFeed { url: url.clone(), meta: FeedMeta::default() }, &[], 0)?;
+                feeds::subscribe(c, &feeds::NewFeed { url: url.clone(), meta: FeedMeta::default(), folder: None }, &[], 0)?;
             }
             Ok(())
         })

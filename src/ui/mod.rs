@@ -1,5 +1,6 @@
 pub mod add_feed;
 pub mod confirm;
+pub mod feed_tree;
 pub mod list;
 pub mod notice;
 mod overlay;

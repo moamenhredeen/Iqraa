@@ -5,6 +5,7 @@ mod db;
 mod fetch;
 mod keymap;
 mod model;
+mod opml;
 mod shell;
 mod ui;
 

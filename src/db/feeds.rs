@@ -11,6 +11,8 @@ use crate::model::{FeedId, FeedMeta, FeedSummary, FeedToFetch, NewArticle};
 pub struct NewFeed {
     pub url: String,
     pub meta: FeedMeta,
+    /// Folder name (from OPML import); `None` for feeds added by URL.
+    pub folder: Option<String>,
 }
 
 fn map_unique(e: rusqlite::Error) -> DbError {
@@ -34,12 +36,13 @@ pub fn subscribe(
 ) -> Result<FeedId, DbError> {
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO feeds (url, title, site_url, etag, last_modified, last_fetched_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        "INSERT INTO feeds (url, title, site_url, folder, etag, last_modified, last_fetched_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
         params![
             feed.url,
             feed.meta.title,
             feed.meta.site_url,
+            feed.folder,
             feed.meta.etag,
             feed.meta.last_modified,
             now
@@ -50,6 +53,63 @@ pub fn subscribe(
     articles::insert_many(&tx, id, articles, now)?;
     tx.commit()?;
     Ok(id)
+}
+
+/// A feed selected in the OPML import review.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportFeed {
+    pub url: String,
+    pub title: Option<String>,
+    pub site_url: Option<String>,
+    pub folder: Option<String>,
+}
+
+/// Subscribes to the given feeds in one transaction (all or nothing). Feeds
+/// whose URL is already subscribed are skipped. New feeds have never been
+/// fetched, so they are due immediately. Returns the number inserted.
+pub fn import(conn: &mut Connection, feeds: &[ImportFeed], now: i64) -> Result<usize, DbError> {
+    let tx = conn.transaction()?;
+    let mut inserted = 0;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO feeds (url, title, site_url, folder, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(url) DO NOTHING",
+        )?;
+        for f in feeds {
+            inserted += stmt.execute(params![f.url, f.title, f.site_url, f.folder, now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// All subscribed feed URLs (to mark "already subscribed" in the import review).
+pub fn subscribed_urls(conn: &Connection) -> Result<std::collections::HashSet<String>, DbError> {
+    let mut stmt = conn.prepare("SELECT url FROM feeds")?;
+    let urls = stmt.query_map([], |r| r.get(0))?;
+    Ok(urls.collect::<Result<_, _>>()?)
+}
+
+/// A subscription for the OPML export dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportRow {
+    pub id: FeedId,
+    pub url: String,
+    pub title: Option<String>,
+    pub site_url: Option<String>,
+    pub folder: Option<String>,
+}
+
+/// All subscriptions, ordered by folder (feeds without folder first) and title.
+pub fn list_for_export(conn: &Connection) -> Result<Vec<ExportRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, url, title, site_url, folder FROM feeds
+         ORDER BY folder IS NOT NULL, folder COLLATE NOCASE, COALESCE(title, url) COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ExportRow { id: FeedId(r.get(0)?), url: r.get(1)?, title: r.get(2)?, site_url: r.get(3)?, folder: r.get(4)? })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Deletes a feed; its articles go with it (ON DELETE CASCADE).
@@ -190,6 +250,7 @@ pub(crate) mod tests {
         NewFeed {
             url: url.into(),
             meta: FeedMeta { title: Some(format!("Feed {url}")), ..Default::default() },
+            folder: None,
         }
     }
 
@@ -303,5 +364,60 @@ pub(crate) mod tests {
         let ids: Vec<_> = due(&c, 10_000, 60 * 60).unwrap().into_iter().map(|f| f.id).collect();
         assert_eq!(ids, vec![old]);
         assert!(!ids.contains(&recent));
+    }
+
+    fn import_feed(url: &str, folder: Option<&str>) -> ImportFeed {
+        ImportFeed { url: url.into(), title: Some(format!("T {url}")), site_url: None, folder: folder.map(Into::into) }
+    }
+
+    #[test]
+    fn import_stores_folder_skips_existing_and_is_due() {
+        let mut c = conn();
+        subscribe(&mut c, &new_feed("https://old"), &[], 100).unwrap();
+        let n = import(
+            &mut c,
+            &[import_feed("https://a", Some("Tech / Rust")), import_feed("https://old", None), import_feed("https://b", None)],
+            200,
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let folder: Option<String> =
+            c.query_row("SELECT folder FROM feeds WHERE url = 'https://a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(folder.as_deref(), Some("Tech / Rust"));
+        // the existing feed is untouched
+        let title: Option<String> =
+            c.query_row("SELECT title FROM feeds WHERE url = 'https://old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(title.as_deref(), Some("Feed https://old"));
+        // imported feeds were never fetched: due right away
+        let due: Vec<_> = due(&c, 200, 1800).unwrap().into_iter().map(|f| f.url).collect();
+        assert_eq!(due, vec!["https://a".to_string(), "https://b".to_string()]);
+        assert!(subscribed_urls(&c).unwrap().contains("https://b"));
+    }
+
+    #[test]
+    fn import_is_all_or_nothing() {
+        let mut c = conn();
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON feeds WHEN NEW.url = 'https://bad' BEGIN SELECT RAISE(ABORT, 'boom'); END;")
+            .unwrap();
+        assert!(import(&mut c, &[import_feed("https://a", None), import_feed("https://bad", None)], 0).is_err());
+        assert_eq!(count(&c).unwrap(), 0);
+    }
+
+    #[test]
+    fn export_list_order() {
+        let mut c = conn();
+        import(
+            &mut c,
+            &[
+                ImportFeed { url: "https://z".into(), title: Some("zeta".into()), site_url: None, folder: Some("rust".into()) },
+                ImportFeed { url: "https://t".into(), title: Some("Top".into()), site_url: None, folder: None },
+                ImportFeed { url: "https://a".into(), title: Some("alpha".into()), site_url: Some("https://a/site".into()), folder: Some("Apps".into()) },
+                ImportFeed { url: "https://b".into(), title: Some("Beta".into()), site_url: None, folder: Some("rust".into()) },
+            ],
+            0,
+        )
+        .unwrap();
+        let urls: Vec<_> = list_for_export(&c).unwrap().into_iter().map(|r| r.url).collect();
+        assert_eq!(urls, vec!["https://t", "https://a", "https://b", "https://z"]);
     }
 }

@@ -25,8 +25,10 @@ use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
 use crate::ui::list::{self, ROW_HEIGHT};
 use crate::ui::title_bar;
-use crate::ui::notice;
+use crate::ui::notice::{self, Notice};
 use crate::ui::picker::{self, Picker, PickerItem, PickerMsg};
+use crate::ui::feed_tree::{self, FeedStatus, FeedTree, TreeFeed, TreeMsg};
+use crate::opml;
 
 const INITIAL_SIZE: Size = Size::new(960.0, 640.0);
 const MIN_SIZE: Size = Size::new(480.0, 320.0);
@@ -83,6 +85,15 @@ pub enum Message {
     FeedsListed(Result<Vec<FeedSummary>, String>),
     FeedPicker(PickerMsg),
     ThemePicker(PickerMsg),
+
+    /// `None`: the open dialog was cancelled.
+    OpmlLoaded(Result<Option<LoadedOpml>, String>),
+    OpmlChecked { session: u64, index: usize, status: FeedStatus },
+    ImportTree(TreeMsg),
+    OpmlImported(Result<usize, String>),
+    ExportLoaded(Result<Vec<feeds::ExportRow>, String>),
+    ExportTree(TreeMsg),
+    OpmlExported(Result<Option<(usize, String)>, String>),
 }
 
 #[derive(Debug)]
@@ -92,7 +103,9 @@ enum Overlay {
     Palette(Picker<Command>),
     FeedPicker(Picker<FeedSummary>),
     ThemePicker(Picker<Theme>),
-    ConfigNotice(Vec<ConfigProblem>),
+    OpmlImport(ImportReview),
+    OpmlExport(ExportSelection),
+    Notice(Notice),
 }
 
 #[derive(Debug, Clone)]
@@ -128,8 +141,64 @@ pub struct App {
     in_flight: HashSet<FeedId>,
     overlay: Option<Overlay>,
     next_request: u64,
+    /// A native file dialog is open (prevents opening a second one).
+    dialog_pending: bool,
     window_height: f32,
     scroll_y: f32,
+}
+
+/// A parsed OPML file plus the already subscribed URLs.
+type LoadedOpml = (Vec<opml::OpmlFeed>, std::collections::HashSet<String>);
+
+/// OPML import review: the parsed feeds, their selection tree, and the
+/// background checks (aborted when the review is dropped).
+#[derive(Debug)]
+struct ImportReview {
+    session: u64,
+    feeds: Vec<opml::OpmlFeed>,
+    tree: FeedTree<usize>,
+    _checks: Vec<iced::task::Handle>,
+}
+
+/// OPML export selection over all subscriptions.
+#[derive(Debug)]
+struct ExportSelection {
+    rows: Vec<feeds::ExportRow>,
+    tree: FeedTree<FeedId>,
+}
+
+/// Keys inside the import/export tree dialogs.
+fn tree_key(key: &Key, picker_move: Option<isize>) -> Option<TreeMsg> {
+    if let Some(delta) = picker_move {
+        return Some(TreeMsg::Move(delta));
+    }
+    match key.as_ref() {
+        Key::Character("j") => Some(TreeMsg::Move(1)),
+        Key::Character("k") => Some(TreeMsg::Move(-1)),
+        Key::Named(Named::Space) => Some(TreeMsg::ToggleCursor),
+        Key::Named(Named::Enter) => Some(TreeMsg::Confirm),
+        _ => None,
+    }
+}
+
+/// Applies a navigation/toggle message to a tree; moving scrolls the cursor into view.
+fn apply_tree_msg<K: Clone + PartialEq>(tree: &mut FeedTree<K>, msg: TreeMsg, visible_rows: usize) -> Task<Message> {
+    match msg {
+        TreeMsg::Move(delta) => {
+            tree.move_cursor(delta);
+            let y = tree.scroll_offset(visible_rows);
+            operation::scroll_to(feed_tree::LIST_ID, operation::AbsoluteOffset { x: 0.0, y })
+        }
+        TreeMsg::ToggleCursor => {
+            tree.toggle_cursor();
+            Task::none()
+        }
+        TreeMsg::Toggle(row) => {
+            tree.toggle(row);
+            Task::none()
+        }
+        TreeMsg::Confirm | TreeMsg::Cancel => Task::none(),
+    }
 }
 
 /// Result of a picker interaction.
@@ -187,8 +256,10 @@ impl App {
             hovered: None,
             filter: None,
             in_flight: HashSet::new(),
-            overlay: (!problems.is_empty()).then_some(Overlay::ConfigNotice(problems)),
+            overlay: (!problems.is_empty())
+                .then(|| Overlay::Notice(Notice::config_problems(&problems, config_path_display()))),
             next_request: 0,
+            dialog_pending: false,
             window_height: INITIAL_SIZE.height,
             scroll_y: 0.0,
         };
@@ -414,6 +485,8 @@ impl App {
                 Task::batch([self.scroll_to_top(), self.load_list()])
             }
             Command::FeedsFetchAll => self.fetch_due(true),
+            Command::FeedsImportOpml => self.start_opml_import(),
+            Command::FeedsExportOpml => self.start_opml_export(),
             Command::PaletteOpen => {
                 let items = COMMANDS
                     .iter()
@@ -473,7 +546,9 @@ impl App {
             Overlay::Palette(_) => picker_msg().map(Message::Palette),
             Overlay::FeedPicker(_) => picker_msg().map(Message::FeedPicker),
             Overlay::ThemePicker(_) => picker_msg().map(Message::ThemePicker),
-            Overlay::ConfigNotice(_) => None,
+            Overlay::OpmlImport(_) => tree_key(key, picker_move).map(Message::ImportTree),
+            Overlay::OpmlExport(_) => tree_key(key, picker_move).map(Message::ExportTree),
+            Overlay::Notice(_) => None,
             Overlay::Confirm(_) if enter => Some(Message::ConfirmAccept),
             Overlay::Confirm(_) => None,
             Overlay::AddFeed(state) => match &state.stage {
@@ -748,6 +823,71 @@ impl App {
                     }
                 }
             }
+            Message::OpmlLoaded(result) => {
+                self.dialog_pending = false;
+                match result {
+                    Ok(None) => Task::none(),
+                    Ok(Some((feeds, subscribed))) => self.open_import_review(feeds, subscribed),
+                    Err(e) => {
+                        self.overlay = Some(Overlay::Notice(Notice::message("Import failed", e)));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpmlChecked { session, index, status } => {
+                if let Some(Overlay::OpmlImport(review)) = &mut self.overlay
+                    && review.session == session
+                {
+                    review.tree.set_status(&index, status);
+                }
+                Task::none()
+            }
+            Message::ImportTree(msg) => self.update_tree(msg, true),
+            Message::ExportTree(msg) => self.update_tree(msg, false),
+            Message::OpmlImported(Ok(n)) => {
+                let text = if n == 1 { "1 feed imported.".to_owned() } else { format!("{n} feeds imported.") };
+                self.overlay = Some(Overlay::Notice(Notice::message("Import finished", text)));
+                if n == 0 {
+                    return Task::none();
+                }
+                // New feeds were never fetched, so they are due right away.
+                Task::batch([self.fetch_due(false), self.load_list()])
+            }
+            Message::OpmlImported(Err(e)) => {
+                self.overlay = Some(Overlay::Notice(Notice::message("Import failed", e)));
+                Task::none()
+            }
+            Message::ExportLoaded(Ok(rows)) => {
+                if rows.is_empty() {
+                    self.overlay = Some(Overlay::Notice(Notice::message("Nothing to export", "No feeds are subscribed.")));
+                    return Task::none();
+                }
+                let items: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        let title = r.title.clone().unwrap_or_else(|| r.url.clone());
+                        (r.folder.clone(), TreeFeed::new(r.id, title, r.url.clone(), FeedStatus::Plain))
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::OpmlExport(ExportSelection { tree: FeedTree::new(items), rows }));
+                Task::none()
+            }
+            Message::ExportLoaded(Err(e)) => {
+                self.overlay = Some(Overlay::Notice(Notice::message("Export failed", e)));
+                Task::none()
+            }
+            Message::OpmlExported(result) => {
+                self.dialog_pending = false;
+                self.overlay = match result {
+                    Ok(None) => None,
+                    Ok(Some((n, path))) => {
+                        let feeds = if n == 1 { "1 feed".to_owned() } else { format!("{n} feeds") };
+                        Some(Overlay::Notice(Notice::message("Export finished", format!("Exported {feeds} to {path}"))))
+                    }
+                    Err(e) => Some(Overlay::Notice(Notice::message("Export failed", e))),
+                };
+                Task::none()
+            }
             Message::ThemePicker(msg) => {
                 let Some(Overlay::ThemePicker(picker)) = &mut self.overlay else {
                     return Task::none();
@@ -767,10 +907,10 @@ impl App {
                         self.theme = theme.clone();
                         if let Err(e) = config::save_theme(&theme.to_string()) {
                             tracing::warn!(error = %e, "could not save theme");
-                            self.overlay = Some(Overlay::ConfigNotice(vec![ConfigProblem {
-                                key: "ui.theme".into(),
-                                message: format!("{e}. The theme is used for this session only."),
-                            }]));
+                            self.overlay = Some(Overlay::Notice(Notice::message(
+                                "Theme not saved",
+                                format!("{e}. The theme is used for this session only."),
+                            )));
                         }
                         Task::none()
                     }
@@ -860,7 +1000,7 @@ impl App {
                 let db = self.db.clone();
                 Task::perform(
                     async move {
-                        let feed = feeds::NewFeed { url: candidate.url, meta: candidate.parsed.meta };
+                        let feed = feeds::NewFeed { url: candidate.url, meta: candidate.parsed.meta, folder: None };
                         let articles = candidate.parsed.articles;
                         db.call(move |c| feeds::subscribe(c, &feed, &articles, model::now()))
                             .await
@@ -961,8 +1101,188 @@ impl App {
             Overlay::ThemePicker(p) => {
                 crate::ui::picker_card(picker::view(p, "Select theme\u{2026}", "No matching themes", accent, Message::ThemePicker))
             }
-            Overlay::ConfigNotice(problems) => notice::view(problems, config_path_display()),
+            Overlay::Notice(n) => notice::view(n),
+            Overlay::OpmlImport(review) => feed_tree::view(feed_tree::TreeView {
+                tree: &review.tree,
+                title: "Import OPML",
+                verb: "Import",
+                list_height: self.tree_list_height(),
+                on_msg: Message::ImportTree,
+            }),
+            Overlay::OpmlExport(export) => feed_tree::view(feed_tree::TreeView {
+                tree: &export.tree,
+                title: "Export OPML",
+                verb: "Export",
+                list_height: self.tree_list_height(),
+                on_msg: Message::ExportTree,
+            }),
         })
+    }
+
+    /// Height for the import/export tree list: about 70 % of the window minus
+    /// the dialog's header, footer and padding.
+    fn tree_list_height(&self) -> f32 {
+        (self.window_height * 0.7 - 130.0).max(feed_tree::ROW_HEIGHT * 4.0)
+    }
+
+    // ---- OPML import / export ------------------------------------------
+
+    /// Import: pick a file, parse it, and load the subscribed URLs to mark duplicates.
+    fn start_opml_import(&mut self) -> Task<Message> {
+        if self.dialog_pending {
+            return Task::none();
+        }
+        self.dialog_pending = true;
+        let db = self.db.clone();
+        Task::perform(
+            async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Import OPML")
+                    .add_filter("OPML", &["opml", "xml"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                    .await
+                else {
+                    return Ok(None); // cancelled
+                };
+                let bytes = tokio::fs::read(file.path()).await.map_err(|e| format!("Could not read the file: {e}"))?;
+                let feeds = opml::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| e.to_string())?;
+                let subscribed = db.call(|c| feeds::subscribed_urls(c)).await.map_err(|e| e.to_string())?;
+                Ok(Some((feeds, subscribed)))
+            },
+            Message::OpmlLoaded,
+        )
+    }
+
+    /// Opens the review with statuses and starts the background checks.
+    fn open_import_review(
+        &mut self,
+        parsed: Vec<opml::OpmlFeed>,
+        subscribed: std::collections::HashSet<String>,
+    ) -> Task<Message> {
+        // List each URL once (first occurrence wins).
+        let mut seen = HashSet::new();
+        let feeds: Vec<_> = parsed.into_iter().filter(|f| seen.insert(f.url.trim().to_owned())).collect();
+        if feeds.is_empty() {
+            self.overlay = Some(Overlay::Notice(Notice::message("Nothing to import", "The file contains no feeds.")));
+            return Task::none();
+        }
+        self.next_request += 1;
+        let session = self.next_request;
+        let mut checks = Vec::new();
+        let mut handles = Vec::new();
+        let items = feeds.iter().enumerate().map(|(i, f)| {
+            let url = f.url.trim().to_owned();
+            let status = if !opml::is_valid_feed_url(&url) {
+                FeedStatus::Invalid
+            } else if subscribed.contains(&url) {
+                FeedStatus::AlreadySubscribed
+            } else {
+                let (task, handle) = Task::perform(self.fetcher.clone().check(url.clone()), move |result| {
+                    let status = match result {
+                        Ok(()) => FeedStatus::Ok,
+                        Err(discover::CheckError::NotAFeed) => FeedStatus::NotAFeed,
+                        Err(e) => FeedStatus::Unreachable(e.to_string()),
+                    };
+                    Message::OpmlChecked { session, index: i, status }
+                })
+                .abortable();
+                checks.push(task);
+                handles.push(handle.abort_on_drop());
+                FeedStatus::Checking
+            };
+            let title = f.title.clone().unwrap_or_else(|| url.clone());
+            (f.folder.clone(), TreeFeed::new(i, title, url, status))
+        });
+        let tree = FeedTree::new(items.collect::<Vec<_>>());
+        self.overlay = Some(Overlay::OpmlImport(ImportReview { session, feeds, tree, _checks: handles }));
+        Task::batch(checks)
+    }
+
+    /// Subscribes the selected feeds (closing the review aborts pending checks).
+    fn confirm_import(&mut self) -> Task<Message> {
+        let Some(Overlay::OpmlImport(review)) = self.overlay.take() else {
+            return Task::none();
+        };
+        let selected: Vec<feeds::ImportFeed> = review
+            .tree
+            .selected_keys()
+            .into_iter()
+            .map(|i| {
+                let f = &review.feeds[i];
+                feeds::ImportFeed {
+                    url: f.url.trim().to_owned(),
+                    title: f.title.clone(),
+                    site_url: f.site_url.clone(),
+                    folder: f.folder.clone(),
+                }
+            })
+            .collect();
+        let db = self.db.clone();
+        Task::perform(
+            async move {
+                db.call(move |c| feeds::import(c, &selected, model::now())).await.map_err(|e| e.to_string())
+            },
+            Message::OpmlImported,
+        )
+    }
+
+    fn start_opml_export(&mut self) -> Task<Message> {
+        let db = self.db.clone();
+        Task::perform(
+            async move { db.call(|c| feeds::list_for_export(c)).await.map_err(|e| e.to_string()) },
+            Message::ExportLoaded,
+        )
+    }
+
+    /// Asks where to save, then writes the selected feeds.
+    fn confirm_export(&mut self) -> Task<Message> {
+        let Some(Overlay::OpmlExport(export)) = self.overlay.take() else {
+            return Task::none();
+        };
+        let keys = export.tree.selected_keys();
+        let selected: Vec<opml::ExportFeed> = export
+            .rows
+            .into_iter()
+            .filter(|r| keys.contains(&r.id))
+            .map(|r| opml::ExportFeed { url: r.url, title: r.title, site_url: r.site_url, folder: r.folder })
+            .collect();
+        self.dialog_pending = true;
+        Task::perform(
+            async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Export OPML")
+                    .set_file_name("iqraa-feeds.opml")
+                    .add_filter("OPML", &["opml"])
+                    .save_file()
+                    .await
+                else {
+                    return Ok(None); // cancelled
+                };
+                let xml = opml::write(&selected, chrono::Utc::now());
+                tokio::fs::write(file.path(), xml).await.map_err(|e| format!("Could not write the file: {e}"))?;
+                Ok(Some((selected.len(), file.path().display().to_string())))
+            },
+            Message::OpmlExported,
+        )
+    }
+
+    /// Tree keys and clicks for the import/export dialogs.
+    fn update_tree(&mut self, msg: TreeMsg, import: bool) -> Task<Message> {
+        let visible = (self.tree_list_height() / feed_tree::ROW_HEIGHT) as usize;
+        match msg {
+            TreeMsg::Confirm if import => self.confirm_import(),
+            TreeMsg::Confirm => self.confirm_export(),
+            TreeMsg::Cancel => {
+                self.close_overlay();
+                Task::none()
+            }
+            msg => match (&mut self.overlay, import) {
+                (Some(Overlay::OpmlImport(review)), true) => apply_tree_msg(&mut review.tree, msg, visible),
+                (Some(Overlay::OpmlExport(export)), false) => apply_tree_msg(&mut export.tree, msg, visible),
+                _ => Task::none(),
+            },
+        }
     }
 
     /// Hands the pointer to the OS move loop (snapping, multi-monitor, DPI).

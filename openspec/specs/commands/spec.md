@@ -22,6 +22,8 @@ Every user action SHALL be available as a command with a stable id and a human-r
 | `feed.go-to` | Go to feed |
 | `view.all-feeds` | Show all feeds |
 | `feeds.fetch-all` | Fetch all feeds now |
+| `feeds.import-opml` | Import OPML… |
+| `feeds.export-opml` | Export OPML… |
 | `palette.open` | Command palette |
 | `ui.switch-theme` | Switch theme |
 | `app.open-config` | Open config file |

@@ -29,6 +29,11 @@ pub fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
     opaque(center(styled_card(content)).style(backdrop))
 }
 
+/// Wider centered card for list dialogs (OPML import/export).
+pub fn wide_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    opaque(center(styled_card(content).width(680)).style(backdrop))
+}
+
 /// Floating picker card near the top: rounded, bordered, soft shadow, no dim
 /// backdrop. A click outside the card closes the picker and is swallowed.
 pub fn picker_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {

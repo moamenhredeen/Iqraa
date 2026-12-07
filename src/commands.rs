@@ -17,6 +17,8 @@ pub enum Command {
     FeedGoTo,
     ViewAllFeeds,
     FeedsFetchAll,
+    FeedsImportOpml,
+    FeedsExportOpml,
     PaletteOpen,
     UiSwitchTheme,
     AppOpenConfig,
@@ -46,6 +48,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::FeedAdd, "feed.add", "Add feed"),
     info(Command::FeedRemove, "feed.remove", "Remove feed"),
     info(Command::FeedsFetchAll, "feeds.fetch-all", "Fetch all feeds now"),
+    info(Command::FeedsImportOpml, "feeds.import-opml", "Import OPML…"),
+    info(Command::FeedsExportOpml, "feeds.export-opml", "Export OPML…"),
     info(Command::PaletteOpen, "palette.open", "Command palette"),
     info(Command::UiSwitchTheme, "ui.switch-theme", "Switch theme"),
     info(Command::AppOpenConfig, "app.open-config", "Open config file"),
@@ -90,6 +94,8 @@ mod tests {
             Command::FeedGoTo,
             Command::ViewAllFeeds,
             Command::FeedsFetchAll,
+            Command::FeedsImportOpml,
+            Command::FeedsExportOpml,
             Command::PaletteOpen,
             Command::UiSwitchTheme,
             Command::AppOpenConfig,
@@ -108,6 +114,8 @@ mod tests {
                 | Command::FeedGoTo
                 | Command::ViewAllFeeds
                 | Command::FeedsFetchAll
+                | Command::FeedsImportOpml
+                | Command::FeedsExportOpml
                 | Command::PaletteOpen
                 | Command::UiSwitchTheme
                 | Command::AppOpenConfig

@@ -11,11 +11,13 @@ futures = "0.3.34"
 iced = { version = "0.14", features = ["tokio"] }
 nucleo-matcher = "0.3.1"
 open = "5.4.5"
+quick-xml = "0.42"
 reqwest = { version = "0.13", features = ["gzip"] }
+rfd = "0.18"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 scraper = "0.29.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing = "0.1.44"
