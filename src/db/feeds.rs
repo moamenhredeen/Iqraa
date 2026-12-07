@@ -68,13 +68,14 @@ fn to_fetch(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedToFetch> {
         url: row.get(1)?,
         etag: row.get(2)?,
         last_modified: row.get(3)?,
+        title: row.get(4)?,
     })
 }
 
 /// Feeds never fetched, or last fetched at least `interval_secs` before `now`.
 pub fn due(conn: &Connection, now: i64, interval_secs: i64) -> Result<Vec<FeedToFetch>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, url, etag, last_modified FROM feeds
+        "SELECT id, url, etag, last_modified, COALESCE(title, url) FROM feeds
          WHERE last_fetched_at IS NULL OR ?1 - last_fetched_at >= ?2
          ORDER BY id",
     )?;
@@ -84,7 +85,7 @@ pub fn due(conn: &Connection, now: i64, interval_secs: i64) -> Result<Vec<FeedTo
 
 /// Every subscribed feed (manual "fetch all now").
 pub fn all(conn: &Connection) -> Result<Vec<FeedToFetch>, DbError> {
-    let mut stmt = conn.prepare("SELECT id, url, etag, last_modified FROM feeds ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT id, url, etag, last_modified, COALESCE(title, url) FROM feeds ORDER BY id")?;
     let rows = stmt.query_map([], to_fetch)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }

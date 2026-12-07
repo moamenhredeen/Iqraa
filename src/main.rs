@@ -5,6 +5,7 @@ mod db;
 mod fetch;
 mod keymap;
 mod model;
+mod shell;
 mod ui;
 
 use std::process::ExitCode;
@@ -19,6 +20,13 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| "iqraa=info,warn".into()),
         )
         .init();
+
+    // Before touching the database: hand over to a running instance if any.
+    if shell::instance::claim() == shell::instance::Claim::Secondary {
+        tracing::info!("Iqraa is already running; asked it to show its window");
+        return ExitCode::SUCCESS;
+    }
+    shell::set_app_id();
 
     // Read once at startup; changes apply after a restart.
     let (config, problems) = config::load();

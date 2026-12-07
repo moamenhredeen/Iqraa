@@ -69,6 +69,11 @@ pub fn list_newest(
     Ok(rows)
 }
 
+/// Unread articles across all feeds.
+pub fn unread_count(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM articles WHERE read = 0", [], |r| r.get(0))?)
+}
+
 pub fn set_read(conn: &Connection, id: ArticleId, read: bool) -> Result<(), DbError> {
     conn.execute("UPDATE articles SET read = ?2 WHERE id = ?1", params![id.0, read])?;
     Ok(())
@@ -160,5 +165,16 @@ mod tests {
         assert!(rows.iter().all(|r| r.feed_id == a));
         assert_eq!(list_newest(&c, 1, Some(a)).unwrap().len(), 1);
         assert_eq!(list_newest(&c, LIST_LIMIT, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn unread_count_across_feeds() {
+        let mut c = conn();
+        feeds::subscribe(&mut c, &new_feed("https://a"), &[article("1", None), article("2", None)], 0).unwrap();
+        feeds::subscribe(&mut c, &new_feed("https://b"), &[article("3", None)], 0).unwrap();
+        assert_eq!(unread_count(&c).unwrap(), 3);
+        let row = list_newest(&c, LIST_LIMIT, None).unwrap().remove(0);
+        set_read(&c, row.id, true).unwrap();
+        assert_eq!(unread_count(&c).unwrap(), 2);
     }
 }

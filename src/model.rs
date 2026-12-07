@@ -20,6 +20,8 @@ pub struct FeedToFetch {
     pub url: String,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Feed title (or URL when untitled), for notifications.
+    pub title: String,
 }
 
 /// Feed-level metadata taken from a successful fetch.

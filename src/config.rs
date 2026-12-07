@@ -28,6 +28,8 @@ pub struct Config {
     pub fetch_interval: Duration,
     pub max_concurrent: usize,
     pub theme: ThemeChoice,
+    /// Show a toast when a fetch cycle finds new articles.
+    pub notifications: bool,
     /// `[keys]` entries (chord, command id) as written; validated by the keymap.
     pub keys: Vec<(String, String)>,
 }
@@ -38,6 +40,7 @@ impl Default for Config {
             fetch_interval: Duration::from_secs(DEFAULT_INTERVAL_MINUTES as u64 * 60),
             max_concurrent: DEFAULT_MAX_CONCURRENT as usize,
             theme: ThemeChoice::Dark,
+            notifications: true,
             keys: Vec::new(),
         }
     }
@@ -105,6 +108,13 @@ pub fn parse(text: &str) -> (Config, Vec<ConfigProblem>) {
                     _ => problems.push(problem("ui.theme", "must be \"dark\" or \"light\"")),
                 },
                 other => problems.push(problem(format!("ui.{other}"), "unknown setting")),
+            }),
+            "notifications" => with_table(section, value, &mut problems, |key, value, problems| match key {
+                "enabled" => match value.as_bool() {
+                    Some(b) => config.notifications = b,
+                    None => problems.push(problem("notifications.enabled", "must be true or false")),
+                },
+                other => problems.push(problem(format!("notifications.{other}"), "unknown setting")),
             }),
             "keys" => with_table(section, value, &mut problems, |chord, value, problems| match value.as_str() {
                 Some(id) => config.keys.push((chord.to_owned(), id.to_owned())),
@@ -176,6 +186,7 @@ pub fn default_template() -> String {
         CONCURRENT_RANGE.end()
     ));
     s.push_str("# [ui]\n## \"dark\" or \"light\".\n# theme = \"dark\"\n\n");
+    s.push_str("# [notifications]\n## Show a toast when a fetch finds new articles.\n# enabled = true\n\n");
     s.push_str(
         "# [keys]\n\
          ## Key chord = command id. Entries replace the default for that key;\n\
@@ -270,6 +281,17 @@ mod tests {
         let keys: Vec<_> = p.iter().map(|p| p.key.as_str()).collect();
         // tables iterate in key order
         assert_eq!(keys, vec!["colour", "fetch.interval_minutes", "keys.\"x\"", "ui.font", "ui.theme"]);
+    }
+
+    #[test]
+    fn notifications_setting() {
+        assert!(parse("").0.notifications);
+        let (c, p) = parse("[notifications]\nenabled = false\n");
+        assert!(!c.notifications);
+        assert!(p.is_empty());
+        let (c, p) = parse("[notifications]\nenabled = \"no\"\n");
+        assert!(c.notifications);
+        assert_eq!(p, vec![problem("notifications.enabled", "must be true or false")]);
     }
 
     #[test]

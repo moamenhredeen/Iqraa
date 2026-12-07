@@ -19,6 +19,8 @@ use crate::fetch::discover::{self, Checked};
 use crate::fetch::{self, FetchReport, Fetcher};
 use crate::keymap::{self, Keymap};
 use crate::model::{self, ArticleId, ArticleRow, FeedId, FeedSummary, FeedToFetch};
+use crate::shell::notify::{self, CycleId, Cycles};
+use crate::shell::{self, ShellEvent, tray::Tray};
 use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
 use crate::ui::list::{self, FilterHeader, HEADER_HEIGHT, ROW_HEIGHT};
@@ -34,6 +36,7 @@ pub struct ListData {
     feed: Option<FeedId>,
     articles: Vec<ArticleRow>,
     feed_count: i64,
+    unread_total: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -41,12 +44,14 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowResized(Size),
+    WindowFocused(bool),
+    ShowWindow,
     ListScrolled(f32),
 
     ArticlesLoaded(Result<ListData, String>),
     Tick,
-    FeedsDue(Result<Vec<FeedToFetch>, String>),
-    FeedFetched(FetchReport),
+    FeedsDue { cycle: CycleId, result: Result<Vec<FeedToFetch>, String> },
+    FeedFetched { cycle: CycleId, title: String, report: FetchReport },
 
     KeyPressed { key: Key, modified_key: Key, modifiers: Modifiers },
     Escape,
@@ -86,7 +91,14 @@ pub struct App {
     keymap: Keymap,
     theme: ThemeChoice,
     fetch_interval_secs: i64,
+    notifications: bool,
+    /// Keeps the tray icon alive (None on platforms without a tray).
+    tray: Option<Tray>,
     window: Option<window::Id>,
+    /// Whether the main window has keyboard focus (suppresses toasts).
+    focused: bool,
+    cycles: Cycles,
+    unread_total: i64,
     articles: Vec<ArticleRow>,
     feed_count: i64,
     selected: Option<ArticleId>,
@@ -130,14 +142,20 @@ impl App {
         }
 
         let fetcher = Fetcher::new(fetch::client(), db.clone(), config.max_concurrent);
-        let (_, open) = window::open(window::Settings { size: INITIAL_SIZE, ..Default::default() });
+        let (_, open) = window::open(window_settings());
         let app = Self {
             db,
             fetcher,
             keymap,
             theme: config.theme,
             fetch_interval_secs: config.fetch_interval.as_secs() as i64,
+            notifications: config.notifications,
+            // Created here: boot runs on the main thread inside the event loop.
+            tray: Tray::create(),
             window: None,
+            focused: false,
+            cycles: Cycles::default(),
+            unread_total: 0,
             articles: Vec::new(),
             feed_count: 0,
             selected: None,
@@ -174,7 +192,19 @@ impl App {
             window::close_events().map(Message::WindowClosed),
             window::resize_events().map(|(_, size)| Message::WindowResized(size)),
             event::listen_with(on_event),
+            Subscription::run(shell::events).map(|event| match event {
+                ShellEvent::ShowWindow => Message::ShowWindow,
+                ShellEvent::FetchAll => Message::Run(Command::FeedsFetchAll),
+                ShellEvent::Quit => Message::Run(Command::AppQuit),
+            }),
         ])
+    }
+
+    fn set_unread_total(&mut self, total: i64) {
+        self.unread_total = total.max(0);
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip(&notify::tooltip(self.unread_total));
+        }
     }
 
     fn filter_id(&self) -> Option<FeedId> {
@@ -191,6 +221,7 @@ impl App {
                         feed,
                         articles: articles::list_newest(c, articles::LIST_LIMIT, feed)?,
                         feed_count: feeds::count(c)?,
+                        unread_total: articles::unread_count(c)?,
                     })
                 })
                 .await
@@ -248,7 +279,10 @@ impl App {
         operation::scroll_to(list::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: 0.0 })
     }
 
-    fn fetch_due(&self, all: bool) -> Task<Message> {
+    /// Starts a fetch cycle: due feeds (or all feeds) fetched under one cycle id,
+    /// so one toast can summarize them.
+    fn fetch_due(&mut self, all: bool) -> Task<Message> {
+        let cycle = self.cycles.begin();
         let db = self.db.clone();
         let interval = self.fetch_interval_secs;
         Task::perform(
@@ -258,8 +292,21 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())
             },
-            Message::FeedsDue,
+            move |result| Message::FeedsDue { cycle, result },
         )
+    }
+
+    /// Opens the main window, or brings the existing one to the front.
+    fn show_window(&mut self) -> Task<Message> {
+        match self.window {
+            Some(id) => Task::batch([window::minimize(id, false), window::gain_focus(id)]),
+            None => {
+                let (id, open) = window::open(window_settings());
+                self.window = Some(id);
+                self.scroll_y = 0.0;
+                open.map(Message::WindowOpened)
+            }
+        }
     }
 
     fn set_read(&mut self, id: ArticleId, read: bool) -> Task<Message> {
@@ -407,15 +454,29 @@ impl App {
         match message {
             Message::WindowOpened(id) => {
                 self.window = Some(id);
+                window::gain_focus(id)
+            }
+            Message::WindowClosed(id) if Some(id) == self.window => {
+                if !shell::CLOSE_TO_TRAY {
+                    return iced::exit();
+                }
+                // Keep running in the tray. The window (and its renderer) is gone;
+                // filter, selection and list stay for the next window.
+                self.window = None;
+                self.focused = false;
+                self.overlay = None;
                 Task::none()
             }
-            // No tray yet: closing the window ends the application.
-            Message::WindowClosed(id) if Some(id) == self.window => iced::exit(),
             Message::WindowClosed(_) => Task::none(),
             Message::WindowResized(size) => {
                 self.window_height = size.height;
                 Task::none()
             }
+            Message::WindowFocused(focused) => {
+                self.focused = focused;
+                Task::none()
+            }
+            Message::ShowWindow => self.show_window(),
             Message::ListScrolled(y) => {
                 self.scroll_y = y;
                 Task::none()
@@ -427,6 +488,7 @@ impl App {
                 }
                 self.articles = data.articles;
                 self.feed_count = data.feed_count;
+                self.set_unread_total(data.unread_total);
                 if self.selected_index().is_none() {
                     self.selected = None;
                 }
@@ -438,26 +500,33 @@ impl App {
             }
 
             Message::Tick => self.fetch_due(false),
-            Message::FeedsDue(Ok(feeds)) => {
+            Message::FeedsDue { cycle, result: Ok(feeds) } => {
                 let tasks: Vec<_> = feeds
                     .into_iter()
                     .filter(|f| self.in_flight.insert(f.id))
-                    .map(|f| Task::perform(self.fetcher.clone().fetch_and_store(f), Message::FeedFetched))
+                    .map(|f| {
+                        let title = f.title.clone();
+                        Task::perform(self.fetcher.clone().fetch_and_store(f), move |report| {
+                            Message::FeedFetched { cycle, title: title.clone(), report }
+                        })
+                    })
                     .collect();
-                tracing::debug!(starting = tasks.len(), in_flight = self.in_flight.len(), "fetch tick");
+                self.cycles.started(cycle, tasks.len());
+                tracing::debug!(cycle, starting = tasks.len(), in_flight = self.in_flight.len(), "fetch cycle");
                 Task::batch(tasks)
             }
-            Message::FeedsDue(Err(e)) => {
+            Message::FeedsDue { result: Err(e), .. } => {
                 tracing::error!(error = %e, "could not query due feeds");
                 Task::none()
             }
-            Message::FeedFetched(report) => {
+            Message::FeedFetched { cycle, title, report } => {
                 self.in_flight.remove(&report.feed_id);
-                tracing::debug!(feed = report.feed_id.0, result = ?report.result, "fetched");
-                match report.result {
-                    Ok(0) | Err(_) => Task::none(),
-                    Ok(_) => self.load_list(),
+                tracing::debug!(cycle, feed = report.feed_id.0, result = ?report.result, "fetched");
+                let new = *report.result.as_ref().unwrap_or(&0);
+                if let Some(news) = self.cycles.finished(cycle, &title, new) {
+                    self.notify(&news);
                 }
+                if new > 0 { self.load_list() } else { Task::none() }
             }
 
             Message::KeyPressed { key, modified_key, modifiers } => {
@@ -498,10 +567,14 @@ impl App {
                 self.open_article(id)
             }
             Message::ReadSaved { id, previous, result } => {
-                if let Err(e) = result {
-                    tracing::error!(error = %e, "could not save read state");
-                    if let Some(a) = self.articles.iter_mut().find(|a| a.id == id) {
-                        a.read = previous;
+                match result {
+                    // read -> unread adds one unread; unread -> read removes one
+                    Ok(()) => self.set_unread_total(self.unread_total + if previous { 1 } else { -1 }),
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not save read state");
+                        if let Some(a) = self.articles.iter_mut().find(|a| a.id == id) {
+                            a.read = previous;
+                        }
                     }
                 }
                 Task::none()
@@ -677,6 +750,19 @@ impl App {
         }
     }
 
+    /// Shows the summary toast for a finished fetch cycle, unless disabled or the
+    /// main window has focus (the list already shows the new articles).
+    fn notify(&self, news: &[(String, usize)]) {
+        let Some((title, body)) = notify::summary(news) else {
+            return;
+        };
+        if !self.notifications || (self.window.is_some() && self.focused) {
+            tracing::debug!(%title, "toast suppressed");
+            return;
+        }
+        shell::toast::show(&title, &body);
+    }
+
     /// "Press a to add a feed", or how to reach the command if it is unbound.
     fn hint_for(&self, command: Command, action: &str) -> String {
         let key = self.keymap.display_for(command);
@@ -722,6 +808,10 @@ impl App {
     }
 }
 
+fn window_settings() -> window::Settings {
+    window::Settings { size: INITIAL_SIZE, icon: shell::window_icon(), ..Default::default() }
+}
+
 fn config_path_display() -> &'static str {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PATH.get_or_init(|| config::path().map(|p| p.display().to_string()).unwrap_or_default())
@@ -730,8 +820,13 @@ fn config_path_display() -> &'static str {
 /// Keyboard routing: Escape always reaches the app (text inputs capture it);
 /// other keys only when no widget handled them.
 fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
-    let Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, modifiers, .. }) = event else {
-        return None;
+    let (key, modified_key, modifiers) = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, modifiers, .. }) => {
+            (key, modified_key, modifiers)
+        }
+        Event::Window(window::Event::Focused) => return Some(Message::WindowFocused(true)),
+        Event::Window(window::Event::Unfocused) => return Some(Message::WindowFocused(false)),
+        _ => return None,
     };
     if matches!(key, Key::Named(Named::Escape)) {
         return Some(Message::Escape);
