@@ -8,29 +8,57 @@ use crate::model::{ArticleId, ArticleRow};
 
 /// Fixed row height, used to scroll the selection into view.
 pub const ROW_HEIGHT: f32 = 30.0;
+/// Height of the feed filter indicator shown above the list.
+pub const HEADER_HEIGHT: f32 = 30.0;
 pub const LIST_ID: &str = "article-list";
+
+/// The feed filter indicator: filtered feed title and how to clear it.
+pub struct FilterHeader<'a> {
+    pub title: &'a str,
+    pub clear_hint: String,
+}
 
 pub fn view<'a>(
     articles: &'a [ArticleRow],
     selected: Option<ArticleId>,
-    feed_count: i64,
+    header: Option<FilterHeader<'a>>,
+    empty_hint: String,
     now: i64,
 ) -> Element<'a, Message> {
-    if articles.is_empty() {
-        let hint = if feed_count == 0 {
-            "No feeds yet. Press  a  to add a feed."
-        } else {
-            "No articles yet. Press  F5  to fetch now."
-        };
-        return container(text(hint).style(text::secondary)).center(Fill).into();
-    }
+    let body: Element<'a, Message> = if articles.is_empty() {
+        container(text(empty_hint).style(text::secondary)).center(Fill).into()
+    } else {
+        let rows = articles.iter().map(|a| row_view(a, Some(a.id) == selected, now));
+        scrollable(column(rows).width(Fill))
+            .id(LIST_ID)
+            .height(Fill)
+            .on_scroll(|viewport| Message::ListScrolled(viewport.absolute_offset().y))
+            .into()
+    };
 
-    let rows = articles.iter().map(|a| row_view(a, Some(a.id) == selected, now));
-    scrollable(column(rows).width(Fill))
-        .id(LIST_ID)
-        .height(Fill)
-        .on_scroll(|viewport| Message::ListScrolled(viewport.absolute_offset().y))
-        .into()
+    match header {
+        None => body,
+        Some(h) => {
+            let bar = container(
+                row![
+                    text("Feed:").style(text::secondary),
+                    text(h.title).wrapping(text::Wrapping::None),
+                    iced::widget::space().width(Fill),
+                    text(h.clear_hint).size(12).style(text::secondary),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .height(HEADER_HEIGHT)
+            .width(Fill)
+            .padding([0, 12])
+            .align_y(iced::Center)
+            .style(|theme: &Theme| {
+                container::Style::default().background(theme.extended_palette().background.weak.color)
+            });
+            column![bar, body].into()
+        }
+    }
 }
 
 fn row_view(article: &ArticleRow, selected: bool, now: i64) -> Element<'_, Message> {

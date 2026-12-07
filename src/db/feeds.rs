@@ -4,7 +4,7 @@
 use rusqlite::{Connection, params};
 
 use super::{DbError, articles};
-use crate::model::{FeedId, FeedMeta, FeedToFetch, NewArticle};
+use crate::model::{FeedId, FeedMeta, FeedSummary, FeedToFetch, NewArticle};
 
 /// A feed to subscribe to, as checked by the Add feed flow.
 #[derive(Debug, Clone)]
@@ -140,6 +140,20 @@ pub fn record_failure(conn: &Connection, id: FeedId, now: i64, error: &str) -> R
     Ok(())
 }
 
+
+/// All feeds with their unread counts, sorted by title (case-insensitive).
+pub fn list_with_unread(conn: &Connection) -> Result<Vec<FeedSummary>, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, COALESCE(f.title, f.url) AS name, COALESCE(SUM(a.read = 0), 0)
+         FROM feeds f LEFT JOIN articles a ON a.feed_id = f.id
+         GROUP BY f.id
+         ORDER BY name COLLATE NOCASE, f.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(FeedSummary { id: FeedId(r.get(0)?), title: r.get(1)?, unread: r.get(2)? })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
 /// Fetch state of a feed: (last_error, error_count, last_fetched_at).
 #[cfg(test)]
 pub type FetchState = (Option<String>, i64, Option<i64>);
@@ -258,5 +272,35 @@ pub(crate) mod tests {
         delete(&c, id).unwrap();
         let n = record_parsed(&mut c, id, 5, &FeedMeta::default(), &[article("a", None)]).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn list_with_unread_counts_and_sorts() {
+        let mut c = conn();
+        let mut zeta = new_feed("https://z");
+        zeta.meta.title = Some("zeta".into());
+        let mut alpha = new_feed("https://a");
+        alpha.meta.title = Some("Alpha".into());
+        let z = subscribe(&mut c, &zeta, &[article("1", None), article("2", None)], 0).unwrap();
+        let a = subscribe(&mut c, &alpha, &[], 0).unwrap();
+        c.execute("UPDATE articles SET read = 1 WHERE guid = '1'", []).unwrap();
+        let list = list_with_unread(&c).unwrap();
+        assert_eq!(
+            list,
+            vec![
+                FeedSummary { id: a, title: "Alpha".into(), unread: 0 },
+                FeedSummary { id: z, title: "zeta".into(), unread: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn due_with_sixty_minute_interval() {
+        let mut c = conn();
+        let recent = subscribe(&mut c, &new_feed("https://recent"), &[], 10_000 - 45 * 60).unwrap();
+        let old = subscribe(&mut c, &new_feed("https://old"), &[], 10_000 - 61 * 60).unwrap();
+        let ids: Vec<_> = due(&c, 10_000, 60 * 60).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![old]);
+        assert!(!ids.contains(&recent));
     }
 }

@@ -53,3 +53,11 @@ pub struct ArticleRow {
     pub sort_time: i64,
     pub read: bool,
 }
+
+/// A feed with its unread count (feed picker).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedSummary {
+    pub id: FeedId,
+    pub title: String,
+    pub unread: i64,
+}

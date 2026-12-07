@@ -14,10 +14,6 @@ use tokio::sync::Semaphore;
 use crate::db::{Db, feeds};
 use crate::model::{self, FeedId, FeedMeta, FeedToFetch, NewArticle};
 
-/// A feed is due again this long after its last fetch attempt.
-pub const FETCH_INTERVAL_SECS: i64 = 30 * 60;
-/// Maximum number of feeds fetched at the same time.
-pub const MAX_CONCURRENT: usize = 4;
 /// Responses larger than this are rejected.
 pub const MAX_BODY: usize = 10 * 1024 * 1024;
 
@@ -229,7 +225,7 @@ pub struct FetchReport {
 }
 
 /// Fetches feeds and stores results. Clones share one concurrency limit, so at
-/// most [`MAX_CONCURRENT`] requests are in flight across all callers.
+/// most `max_concurrent` requests are in flight across all callers.
 #[derive(Clone)]
 pub struct Fetcher {
     client: reqwest::Client,
@@ -244,8 +240,8 @@ impl std::fmt::Debug for Fetcher {
 }
 
 impl Fetcher {
-    pub fn new(client: reqwest::Client, db: Db) -> Self {
-        Self { client, db, limit: Arc::new(Semaphore::new(MAX_CONCURRENT)) }
+    pub fn new(client: reqwest::Client, db: Db, max_concurrent: usize) -> Self {
+        Self { client, db, limit: Arc::new(Semaphore::new(max_concurrent.max(1))) }
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -310,6 +306,8 @@ mod tests {
     use super::test_server::{Reply, serve};
     use super::*;
     use crate::db::articles;
+
+    const DEFAULT_CONCURRENT: usize = crate::config::DEFAULT_MAX_CONCURRENT as usize;
 
     const RSS: &str = r#"<?xml version="1.0"?>
 <rss version="2.0"><channel>
@@ -454,7 +452,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let due = db.call(|c| feeds::due(c, FETCH_INTERVAL_SECS * 10, FETCH_INTERVAL_SECS)).await.unwrap();
+        let due = db.call(|c| feeds::due(c, 1_000_000, 1800)).await.unwrap();
         (db, due)
     }
 
@@ -470,13 +468,13 @@ mod tests {
         let (db, due) = db_with_feeds(&urls).await;
         assert_eq!(due.len(), 10);
 
-        let fetcher = Fetcher::new(client(), db.clone());
+        let fetcher = Fetcher::new(client(), db.clone(), DEFAULT_CONCURRENT);
         let reports = futures::future::join_all(
             due.into_iter().map(|f| fetcher.clone().fetch_and_store(f)),
         )
         .await;
 
-        assert!(server.max_concurrent() <= MAX_CONCURRENT, "max {}", server.max_concurrent());
+        assert!(server.max_concurrent() <= DEFAULT_CONCURRENT, "max {}", server.max_concurrent());
         assert!(server.max_concurrent() >= 2, "requests should overlap");
         let failed: Vec<_> = reports.iter().filter(|r| r.result.is_err()).collect();
         assert_eq!(failed.len(), 1);
@@ -487,7 +485,7 @@ mod tests {
         assert_eq!(state.0.as_deref(), Some("server returned HTTP 500"));
         assert_eq!(state.1, 1);
         assert!(state.2.is_some(), "failed feed still gets last_fetched_at");
-        let rows = db.call(|c| articles::list_newest(c, 1000)).await.unwrap();
+        let rows = db.call(|c| articles::list_newest(c, 1000, None)).await.unwrap();
         assert_eq!(rows.len(), 27);
     }
 
@@ -495,10 +493,20 @@ mod tests {
     async fn refetch_does_not_duplicate() {
         let server = serve(|_| Reply::ok(RSS)).await;
         let (db, due) = db_with_feeds(&[server.url("/feed")]).await;
-        let fetcher = Fetcher::new(client(), db.clone());
+        let fetcher = Fetcher::new(client(), db.clone(), DEFAULT_CONCURRENT);
         let first = fetcher.clone().fetch_and_store(due[0].clone()).await;
         let second = fetcher.fetch_and_store(due[0].clone()).await;
         assert_eq!(first.result, Ok(3));
         assert_eq!(second.result, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn configured_concurrency_is_respected() {
+        let server = serve(|_| Reply::ok(RSS).delay(Duration::from_millis(100))).await;
+        let urls: Vec<String> = (0..10).map(|i| server.url(&format!("/f{i}"))).collect();
+        let (db, due) = db_with_feeds(&urls).await;
+        let fetcher = Fetcher::new(client(), db, 2);
+        futures::future::join_all(due.into_iter().map(|f| fetcher.clone().fetch_and_store(f))).await;
+        assert_eq!(server.max_concurrent(), 2);
     }
 }

@@ -1,6 +1,9 @@
 mod app;
+mod commands;
+mod config;
 mod db;
 mod fetch;
+mod keymap;
 mod model;
 mod ui;
 
@@ -17,6 +20,9 @@ fn main() -> ExitCode {
         )
         .init();
 
+    // Read once at startup; changes apply after a restart.
+    let (config, problems) = config::load();
+
     let db = match db::prepare_db_path()
         .map_err(|e| e.to_string())
         .and_then(|path| {
@@ -31,10 +37,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = iced::daemon(move || App::new(db.clone()), App::update, App::view)
-        .title(App::title)
-        .subscription(App::subscription)
-        .run();
+    let result = iced::daemon(
+        move || App::new(db.clone(), config.clone(), problems.clone()),
+        App::update,
+        App::view,
+    )
+    .title(App::title)
+    .theme(App::theme)
+    .subscription(App::subscription)
+    .run();
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

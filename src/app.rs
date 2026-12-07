@@ -1,29 +1,37 @@
 //! Application state, messages and update logic.
 //!
-//! Every user action is a [`Message`]. Keys reach messages through
-//! [`App::key_to_message`] (temporary fixed keymap, replaced by the command
-//! system later).
+//! Every user action is a [`Command`] run through [`App::run`]. Keys reach
+//! commands through the configurable [`Keymap`]; the command palette lists
+//! them all. Overlays (palette, feed picker, Add feed, confirmations, config
+//! notice) handle their own keys.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
-use iced::keyboard::{self, Key, key::Named};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{operation, stack};
-use iced::{Element, Event, Size, Subscription, Task, event, time, window};
+use iced::{Element, Event, Size, Subscription, Task, Theme, event, time, window};
 
+use crate::commands::{COMMANDS, Command};
+use crate::config::{self, Config, ConfigProblem, ThemeChoice};
 use crate::db::{Db, articles, feeds};
 use crate::fetch::discover::{self, Checked};
-use crate::fetch::{self, FETCH_INTERVAL_SECS, FetchReport, Fetcher};
-use crate::model::{self, ArticleId, ArticleRow, FeedToFetch};
+use crate::fetch::{self, FetchReport, Fetcher};
+use crate::keymap::{self, Keymap};
+use crate::model::{self, ArticleId, ArticleRow, FeedId, FeedSummary, FeedToFetch};
 use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
-use crate::ui::list::{self, ROW_HEIGHT};
+use crate::ui::list::{self, FilterHeader, HEADER_HEIGHT, ROW_HEIGHT};
+use crate::ui::notice;
+use crate::ui::picker::{self, Picker, PickerItem, PickerMsg};
 
 const INITIAL_SIZE: Size = Size::new(960.0, 640.0);
 const TICK: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct ListData {
+    /// The filter this list was loaded for; stale loads are dropped.
+    feed: Option<FeedId>,
     articles: Vec<ArticleRow>,
     feed_count: i64,
 }
@@ -37,61 +45,105 @@ pub enum Message {
 
     ArticlesLoaded(Result<ListData, String>),
     Tick,
-    FetchAll,
     FeedsDue(Result<Vec<FeedToFetch>, String>),
     FeedFetched(FetchReport),
 
-    KeyPressed(Key),
+    KeyPressed { key: Key, modified_key: Key, modifiers: Modifiers },
     Escape,
-    SelectNext,
-    SelectPrev,
+    Run(Command),
     Clicked(ArticleId),
     DoubleClicked(ArticleId),
-    OpenSelected,
-    ToggleRead,
     ReadSaved { id: ArticleId, previous: bool, result: Result<(), String> },
 
-    ShowAddFeed,
     AddFeed(AddFeedMsg),
-    RequestRemoveFeed,
     ConfirmAccept,
-    FeedRemoved(Result<(), String>),
+    FeedRemoved { feed_id: FeedId, result: Result<(), String> },
     CloseOverlay,
+
+    Palette(PickerMsg),
+    FeedsListed(Result<Vec<FeedSummary>, String>),
+    FeedPicker(PickerMsg),
 }
 
 #[derive(Debug)]
 enum Overlay {
     AddFeed(AddFeed),
     Confirm(PendingAction),
+    Palette(Picker<Command>),
+    FeedPicker(Picker<FeedSummary>),
+    ConfigNotice(Vec<ConfigProblem>),
+}
+
+#[derive(Debug, Clone)]
+struct FeedFilter {
+    id: FeedId,
+    title: String,
 }
 
 pub struct App {
     db: Db,
     fetcher: Fetcher,
+    keymap: Keymap,
+    theme: ThemeChoice,
+    fetch_interval_secs: i64,
     window: Option<window::Id>,
     articles: Vec<ArticleRow>,
     feed_count: i64,
     selected: Option<ArticleId>,
-    in_flight: HashSet<model::FeedId>,
+    filter: Option<FeedFilter>,
+    in_flight: HashSet<FeedId>,
     overlay: Option<Overlay>,
     next_request: u64,
     window_height: f32,
     scroll_y: f32,
 }
 
+/// Result of a picker interaction.
+enum PickerStep<T> {
+    Nothing,
+    Task(Task<Message>),
+    Chosen(T),
+}
+
+fn picker_step<T: Clone>(picker: &mut Picker<T>, msg: PickerMsg) -> PickerStep<T> {
+    match msg {
+        PickerMsg::Query(q) => {
+            picker.set_query(q);
+            PickerStep::Task(operation::scroll_to(picker::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: 0.0 }))
+        }
+        PickerMsg::Move(delta) => {
+            picker.move_highlight(delta);
+            let y = picker.scroll_offset();
+            PickerStep::Task(operation::scroll_to(picker::LIST_ID, operation::AbsoluteOffset { x: 0.0, y }))
+        }
+        PickerMsg::Submit => picker.selected().cloned().map_or(PickerStep::Nothing, PickerStep::Chosen),
+        PickerMsg::Pick(pos) => picker.at(pos).cloned().map_or(PickerStep::Nothing, PickerStep::Chosen),
+    }
+}
+
 impl App {
-    pub fn new(db: Db) -> (Self, Task<Message>) {
-        let fetcher = Fetcher::new(fetch::client(), db.clone());
+    pub fn new(db: Db, config: Config, mut problems: Vec<ConfigProblem>) -> (Self, Task<Message>) {
+        let (keymap, key_problems) = Keymap::build(&config.keys);
+        problems.extend(key_problems);
+        for p in &problems {
+            tracing::warn!(key = %p.key, problem = %p.message, "config problem");
+        }
+
+        let fetcher = Fetcher::new(fetch::client(), db.clone(), config.max_concurrent);
         let (_, open) = window::open(window::Settings { size: INITIAL_SIZE, ..Default::default() });
         let app = Self {
             db,
             fetcher,
+            keymap,
+            theme: config.theme,
+            fetch_interval_secs: config.fetch_interval.as_secs() as i64,
             window: None,
             articles: Vec::new(),
             feed_count: 0,
             selected: None,
+            filter: None,
             in_flight: HashSet::new(),
-            overlay: None,
+            overlay: (!problems.is_empty()).then_some(Overlay::ConfigNotice(problems)),
             next_request: 0,
             window_height: INITIAL_SIZE.height,
             scroll_y: 0.0,
@@ -109,6 +161,13 @@ impl App {
         "Iqraa".into()
     }
 
+    pub fn theme(&self, _window: window::Id) -> Theme {
+        match self.theme {
+            ThemeChoice::Dark => Theme::Dark,
+            ThemeChoice::Light => Theme::Light,
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             time::every(TICK).map(|_| Message::Tick),
@@ -118,13 +177,19 @@ impl App {
         ])
     }
 
+    fn filter_id(&self) -> Option<FeedId> {
+        self.filter.as_ref().map(|f| f.id)
+    }
+
     fn load_list(&self) -> Task<Message> {
         let db = self.db.clone();
+        let feed = self.filter_id();
         Task::perform(
             async move {
-                db.call(|c| {
+                db.call(move |c| {
                     Ok(ListData {
-                        articles: articles::list_newest(c, articles::LIST_LIMIT)?,
+                        feed,
+                        articles: articles::list_newest(c, articles::LIST_LIMIT, feed)?,
                         feed_count: feeds::count(c)?,
                     })
                 })
@@ -145,14 +210,19 @@ impl App {
 
     /// Moves the selection by `delta` rows and scrolls it into view.
     fn move_selection(&mut self, delta: isize) -> Task<Message> {
+        let index = match self.selected_index() {
+            None => 0,
+            Some(i) => i.saturating_add_signed(delta),
+        };
+        self.select_index(index)
+    }
+
+    /// Selects the row at `index` (clamped) and scrolls it into view.
+    fn select_index(&mut self, index: usize) -> Task<Message> {
         if self.articles.is_empty() {
             return Task::none();
         }
-        let last = self.articles.len() - 1;
-        let index = match self.selected_index() {
-            None => 0,
-            Some(i) => i.saturating_add_signed(delta).min(last),
-        };
+        let index = index.min(self.articles.len() - 1);
         self.selected = Some(self.articles[index].id);
         self.scroll_into_view(index)
     }
@@ -160,7 +230,8 @@ impl App {
     fn scroll_into_view(&mut self, index: usize) -> Task<Message> {
         let top = index as f32 * ROW_HEIGHT;
         let bottom = top + ROW_HEIGHT;
-        let viewport = self.window_height;
+        let header = if self.filter.is_some() { HEADER_HEIGHT } else { 0.0 };
+        let viewport = self.window_height - header;
         let target = if top < self.scroll_y {
             top
         } else if bottom > self.scroll_y + viewport {
@@ -172,12 +243,18 @@ impl App {
         operation::scroll_to(list::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: target })
     }
 
+    fn scroll_to_top(&mut self) -> Task<Message> {
+        self.scroll_y = 0.0;
+        operation::scroll_to(list::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: 0.0 })
+    }
+
     fn fetch_due(&self, all: bool) -> Task<Message> {
         let db = self.db.clone();
+        let interval = self.fetch_interval_secs;
         Task::perform(
             async move {
                 let now = model::now();
-                db.call(move |c| if all { feeds::all(c) } else { feeds::due(c, now, FETCH_INTERVAL_SECS) })
+                db.call(move |c| if all { feeds::all(c) } else { feeds::due(c, now, interval) })
                     .await
                     .map_err(|e| e.to_string())
             },
@@ -214,24 +291,98 @@ impl App {
         self.set_read(id, true)
     }
 
-    /// Temporary fixed keymap for the article list (no overlay open).
-    fn key_to_message(&self, key: &Key) -> Option<Message> {
-        match key.as_ref() {
-            Key::Character("j") | Key::Named(Named::ArrowDown) => Some(Message::SelectNext),
-            Key::Character("k") | Key::Named(Named::ArrowUp) => Some(Message::SelectPrev),
-            Key::Named(Named::Enter) => Some(Message::OpenSelected),
-            Key::Character("r") => Some(Message::ToggleRead),
-            Key::Character("a") => Some(Message::ShowAddFeed),
-            Key::Named(Named::Delete) => Some(Message::RequestRemoveFeed),
-            Key::Named(Named::F5) => Some(Message::FetchAll),
-            _ => None,
+    /// Runs a command. The single entry point for keys, palette (and tray later).
+    fn run(&mut self, command: Command) -> Task<Message> {
+        match command {
+            Command::ArticleNext => self.move_selection(1),
+            Command::ArticlePrev => self.move_selection(-1),
+            Command::ArticleFirst => self.select_index(0),
+            Command::ArticleLast => self.select_index(usize::MAX),
+            Command::ArticleOpen => match self.selected {
+                Some(id) => self.open_article(id),
+                None => Task::none(),
+            },
+            Command::ArticleToggleRead => match self.selected_article() {
+                Some(a) => {
+                    let (id, read) = (a.id, !a.read);
+                    self.set_read(id, read)
+                }
+                None => Task::none(),
+            },
+            Command::FeedAdd => {
+                self.next_request += 1;
+                self.overlay = Some(Overlay::AddFeed(AddFeed::new(self.next_request)));
+                operation::focus(add_feed::INPUT_ID)
+            }
+            Command::FeedRemove => {
+                // The filtered feed when filtering, else the selected article's feed.
+                let target = self
+                    .filter
+                    .as_ref()
+                    .map(|f| (f.id, f.title.clone()))
+                    .or_else(|| self.selected_article().map(|a| (a.feed_id, a.feed_title.clone())));
+                if let Some((feed_id, title)) = target {
+                    self.overlay = Some(Overlay::Confirm(PendingAction::RemoveFeed { feed_id, title }));
+                }
+                Task::none()
+            }
+            Command::FeedGoTo => {
+                let db = self.db.clone();
+                Task::perform(
+                    async move { db.call(|c| feeds::list_with_unread(c)).await.map_err(|e| e.to_string()) },
+                    Message::FeedsListed,
+                )
+            }
+            Command::ViewAllFeeds => {
+                if self.filter.take().is_none() {
+                    return Task::none();
+                }
+                self.selected = None;
+                Task::batch([self.scroll_to_top(), self.load_list()])
+            }
+            Command::FeedsFetchAll => self.fetch_due(true),
+            Command::PaletteOpen => {
+                let items = COMMANDS
+                    .iter()
+                    .map(|c| PickerItem {
+                        label: c.title.to_owned(),
+                        detail: self.keymap.display_for(c.command),
+                        value: c.command,
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::Palette(Picker::new(items)));
+                operation::focus(picker::INPUT_ID)
+            }
+            Command::AppOpenConfig => {
+                match config::open_in_editor() {
+                    Ok(path) => tracing::info!(path = %path.display(), "opened config"),
+                    Err(e) => tracing::error!(error = %e, "could not open config"),
+                }
+                Task::none()
+            }
+            Command::AppQuit => iced::exit(),
         }
     }
 
-    /// Keys while an overlay is open (text input keys never get here).
-    fn overlay_key(&self, key: &Key) -> Option<Message> {
+    /// Keys while an overlay is open (keys captured by text inputs never get here).
+    fn overlay_key(&self, key: &Key, modifiers: Modifiers) -> Option<Message> {
         let enter = matches!(key.as_ref(), Key::Named(Named::Enter));
+        let picker_move = match key.as_ref() {
+            Key::Named(Named::ArrowDown) => Some(1),
+            Key::Named(Named::ArrowUp) => Some(-1),
+            Key::Character("j") if modifiers.control() => Some(1),
+            Key::Character("k") if modifiers.control() => Some(-1),
+            _ => None,
+        };
+        let picker_msg = || match picker_move {
+            Some(d) => Some(PickerMsg::Move(d)),
+            None if enter => Some(PickerMsg::Submit),
+            None => None,
+        };
         match self.overlay.as_ref()? {
+            Overlay::Palette(_) => picker_msg().map(Message::Palette),
+            Overlay::FeedPicker(_) => picker_msg().map(Message::FeedPicker),
+            Overlay::ConfigNotice(_) => None,
             Overlay::Confirm(_) if enter => Some(Message::ConfirmAccept),
             Overlay::Confirm(_) => None,
             Overlay::AddFeed(state) => match &state.stage {
@@ -271,6 +422,9 @@ impl App {
             }
 
             Message::ArticlesLoaded(Ok(data)) => {
+                if data.feed != self.filter_id() {
+                    return Task::none(); // loaded for a filter that is no longer active
+                }
                 self.articles = data.articles;
                 self.feed_count = data.feed_count;
                 if self.selected_index().is_none() {
@@ -284,7 +438,6 @@ impl App {
             }
 
             Message::Tick => self.fetch_due(false),
-            Message::FetchAll => self.fetch_due(true),
             Message::FeedsDue(Ok(feeds)) => {
                 let tasks: Vec<_> = feeds
                     .into_iter()
@@ -307,17 +460,35 @@ impl App {
                 }
             }
 
-            Message::KeyPressed(key) => {
-                tracing::trace!(?key, overlay = self.overlay.is_some(), "key");
-                let next = if self.overlay.is_some() { self.overlay_key(&key) } else { self.key_to_message(&key) };
-                next.map_or_else(Task::none, |m| self.update(m))
+            Message::KeyPressed { key, modified_key, modifiers } => {
+                tracing::trace!(?key, ?modified_key, overlay = self.overlay.is_some(), "key");
+                if self.overlay.is_some() {
+                    return self.overlay_key(&key, modifiers).map_or_else(Task::none, |m| self.update(m));
+                }
+                match keymap::chord_from_event(&key, &modified_key, modifiers)
+                    .and_then(|chord| self.keymap.lookup(&chord))
+                {
+                    Some(command) => self.run(command),
+                    None => Task::none(),
+                }
             }
-            Message::Escape | Message::CloseOverlay => {
+            Message::Escape => {
+                if self.overlay.take().is_some() {
+                    return Task::none();
+                }
+                let escape = keymap::Chord {
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    key: keymap::ChordKey::Named(Named::Escape),
+                };
+                self.keymap.lookup(&escape).map_or_else(Task::none, |c| self.run(c))
+            }
+            Message::CloseOverlay => {
                 self.overlay = None;
                 Task::none()
             }
-            Message::SelectNext => self.move_selection(1),
-            Message::SelectPrev => self.move_selection(-1),
+            Message::Run(command) => self.run(command),
             Message::Clicked(id) => {
                 self.selected = Some(id);
                 Task::none()
@@ -326,17 +497,6 @@ impl App {
                 self.selected = Some(id);
                 self.open_article(id)
             }
-            Message::OpenSelected => match self.selected {
-                Some(id) => self.open_article(id),
-                None => Task::none(),
-            },
-            Message::ToggleRead => match self.selected_article() {
-                Some(a) => {
-                    let (id, read) = (a.id, !a.read);
-                    self.set_read(id, read)
-                }
-                None => Task::none(),
-            },
             Message::ReadSaved { id, previous, result } => {
                 if let Err(e) = result {
                     tracing::error!(error = %e, "could not save read state");
@@ -347,27 +507,13 @@ impl App {
                 Task::none()
             }
 
-            Message::ShowAddFeed => {
-                self.next_request += 1;
-                self.overlay = Some(Overlay::AddFeed(AddFeed::new(self.next_request)));
-                operation::focus(add_feed::INPUT_ID)
-            }
             Message::AddFeed(msg) => self.update_add_feed(msg),
-            Message::RequestRemoveFeed => {
-                if let Some(a) = self.selected_article() {
-                    self.overlay = Some(Overlay::Confirm(PendingAction::RemoveFeed {
-                        feed_id: a.feed_id,
-                        title: a.feed_title.clone(),
-                    }));
-                }
-                Task::none()
-            }
             Message::ConfirmAccept => match self.overlay.take() {
                 Some(Overlay::Confirm(PendingAction::RemoveFeed { feed_id, .. })) => {
                     let db = self.db.clone();
                     Task::perform(
                         async move { db.call(move |c| feeds::delete(c, feed_id)).await.map_err(|e| e.to_string()) },
-                        Message::FeedRemoved,
+                        move |result| Message::FeedRemoved { feed_id, result },
                     )
                 }
                 other => {
@@ -375,11 +521,63 @@ impl App {
                     Task::none()
                 }
             },
-            Message::FeedRemoved(result) => {
+            Message::FeedRemoved { feed_id, result } => {
                 if let Err(e) = result {
                     tracing::error!(error = %e, "could not remove feed");
+                } else if self.filter_id() == Some(feed_id) {
+                    self.filter = None;
+                    self.selected = None;
+                    return Task::batch([self.scroll_to_top(), self.load_list()]);
                 }
                 self.load_list()
+            }
+
+            Message::Palette(msg) => {
+                let Some(Overlay::Palette(picker)) = &mut self.overlay else {
+                    return Task::none();
+                };
+                match picker_step(picker, msg) {
+                    PickerStep::Nothing => Task::none(),
+                    PickerStep::Task(task) => task,
+                    PickerStep::Chosen(command) => {
+                        self.overlay = None; // close first; the command may open its own view
+                        Task::done(Message::Run(command))
+                    }
+                }
+            }
+            Message::FeedsListed(Ok(list)) => {
+                if self.overlay.is_some() {
+                    return Task::none(); // something else opened meanwhile
+                }
+                let items = list
+                    .into_iter()
+                    .map(|f| PickerItem {
+                        label: f.title.clone(),
+                        detail: if f.unread > 0 { format!("{} unread", f.unread) } else { String::new() },
+                        value: f,
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::FeedPicker(Picker::new(items)));
+                operation::focus(picker::INPUT_ID)
+            }
+            Message::FeedsListed(Err(e)) => {
+                tracing::error!(error = %e, "could not list feeds");
+                Task::none()
+            }
+            Message::FeedPicker(msg) => {
+                let Some(Overlay::FeedPicker(picker)) = &mut self.overlay else {
+                    return Task::none();
+                };
+                match picker_step(picker, msg) {
+                    PickerStep::Nothing => Task::none(),
+                    PickerStep::Task(task) => task,
+                    PickerStep::Chosen(feed) => {
+                        self.overlay = None;
+                        self.filter = Some(FeedFilter { id: feed.id, title: feed.title });
+                        self.selected = None;
+                        Task::batch([self.scroll_to_top(), self.load_list()])
+                    }
+                }
             }
         }
     }
@@ -479,25 +677,64 @@ impl App {
         }
     }
 
-    pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let now = model::now();
-        let main = list::view(&self.articles, self.selected, self.feed_count, now);
-        match &self.overlay {
-            None => main,
-            Some(Overlay::AddFeed(state)) => stack![main, add_feed::view(state)].into(),
-            Some(Overlay::Confirm(action)) => stack![main, confirm::view(action)].into(),
+    /// "Press a to add a feed", or how to reach the command if it is unbound.
+    fn hint_for(&self, command: Command, action: &str) -> String {
+        let key = self.keymap.display_for(command);
+        if key.is_empty() {
+            let palette = self.keymap.display_for(Command::PaletteOpen);
+            format!("Run \u{201C}{}\u{201D} from the command palette ({palette}) to {action}.", command.info().title)
+        } else {
+            format!("Press {key} to {action}.")
         }
     }
+
+    pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
+        let now = model::now();
+        let empty_hint = if self.feed_count == 0 {
+            format!("No feeds yet. {}", self.hint_for(Command::FeedAdd, "add a feed"))
+        } else if self.filter.is_some() {
+            "No articles in this feed.".to_owned()
+        } else {
+            format!("No articles yet. {}", self.hint_for(Command::FeedsFetchAll, "fetch now"))
+        };
+        let header = self.filter.as_ref().map(|f| {
+            let key = self.keymap.display_for(Command::ViewAllFeeds);
+            FilterHeader {
+                title: &f.title,
+                clear_hint: if key.is_empty() { String::new() } else { format!("{key}: all feeds") },
+            }
+        });
+        let main = list::view(&self.articles, self.selected, header, empty_hint, now);
+
+        let overlay: Element<'_, Message> = match &self.overlay {
+            None => return main,
+            Some(Overlay::AddFeed(state)) => add_feed::view(state),
+            Some(Overlay::Confirm(action)) => confirm::view(action),
+            Some(Overlay::Palette(p)) => {
+                crate::ui::overlay_card_top(picker::view(p, "Type a command\u{2026}", "No matching commands", Message::Palette))
+            }
+            Some(Overlay::FeedPicker(p)) => {
+                crate::ui::overlay_card_top(picker::view(p, "Go to feed\u{2026}", "No feeds", Message::FeedPicker))
+            }
+            Some(Overlay::ConfigNotice(problems)) => notice::view(problems, config_path_display()),
+        };
+        stack![main, overlay].into()
+    }
+}
+
+fn config_path_display() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| config::path().map(|p| p.display().to_string()).unwrap_or_default())
 }
 
 /// Keyboard routing: Escape always reaches the app (text inputs capture it);
 /// other keys only when no widget handled them.
 fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
-    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, modifiers, .. }) = event else {
         return None;
     };
     if matches!(key, Key::Named(Named::Escape)) {
         return Some(Message::Escape);
     }
-    (status == event::Status::Ignored).then_some(Message::KeyPressed(key))
+    (status == event::Status::Ignored).then_some(Message::KeyPressed { key, modified_key, modifiers })
 }

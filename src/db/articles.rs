@@ -36,16 +36,22 @@ pub fn insert_many(
     Ok(inserted)
 }
 
-/// The newest `limit` articles across all feeds, newest first.
-pub fn list_newest(conn: &Connection, limit: usize) -> Result<Vec<ArticleRow>, DbError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.feed_id, COALESCE(f.title, f.url), COALESCE(a.title, '(untitled)'),
+/// The newest `limit` articles, newest first: across all feeds, or of one feed.
+pub fn list_newest(
+    conn: &Connection,
+    limit: usize,
+    feed: Option<FeedId>,
+) -> Result<Vec<ArticleRow>, DbError> {
+    const SELECT: &str = "SELECT a.id, a.feed_id, COALESCE(f.title, f.url), COALESCE(a.title, '(untitled)'),
                 a.url, COALESCE(a.published_at, a.fetched_at), a.read
-         FROM articles a JOIN feeds f ON f.id = a.feed_id
-         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt.query_map([limit as i64], |r| {
+         FROM articles a JOIN feeds f ON f.id = a.feed_id";
+    const ORDER: &str = "ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC LIMIT ?1";
+    // Two statements rather than `?2 IS NULL OR ...`, so each can use its index.
+    let (mut stmt, feed_id) = match feed {
+        None => (conn.prepare_cached(&format!("{SELECT} {ORDER}"))?, None),
+        Some(id) => (conn.prepare_cached(&format!("{SELECT} WHERE a.feed_id = ?2 {ORDER}"))?, Some(id.0)),
+    };
+    let map_row = |r: &rusqlite::Row<'_>| {
         Ok(ArticleRow {
             id: ArticleId(r.get(0)?),
             feed_id: FeedId(r.get(1)?),
@@ -55,8 +61,12 @@ pub fn list_newest(conn: &Connection, limit: usize) -> Result<Vec<ArticleRow>, D
             sort_time: r.get(5)?,
             read: r.get(6)?,
         })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let rows = match feed_id {
+        None => stmt.query_map(params![limit as i64], map_row)?.collect::<Result<_, _>>()?,
+        Some(id) => stmt.query_map(params![limit as i64, id], map_row)?.collect::<Result<_, _>>()?,
+    };
+    Ok(rows)
 }
 
 pub fn set_read(conn: &Connection, id: ArticleId, read: bool) -> Result<(), DbError> {
@@ -75,7 +85,7 @@ mod tests {
         let id = feeds::subscribe(&mut c, &new_feed("https://a"), &[article("x", Some(1))], 0).unwrap();
         let n = insert_many(&c, id, &[article("x", Some(1)), article("y", Some(2))], 5).unwrap();
         assert_eq!(n, 1);
-        assert_eq!(list_newest(&c, LIST_LIMIT).unwrap().len(), 2);
+        assert_eq!(list_newest(&c, LIST_LIMIT, None).unwrap().len(), 2);
     }
 
     #[test]
@@ -83,17 +93,17 @@ mod tests {
         let mut c = conn();
         feeds::subscribe(&mut c, &new_feed("https://a"), &[article("x", Some(1))], 0).unwrap();
         feeds::subscribe(&mut c, &new_feed("https://b"), &[article("x", Some(1))], 0).unwrap();
-        assert_eq!(list_newest(&c, LIST_LIMIT).unwrap().len(), 2);
+        assert_eq!(list_newest(&c, LIST_LIMIT, None).unwrap().len(), 2);
     }
 
     #[test]
     fn read_state_survives_reinsert() {
         let mut c = conn();
         let id = feeds::subscribe(&mut c, &new_feed("https://a"), &[article("x", Some(1))], 0).unwrap();
-        let row = &list_newest(&c, LIST_LIMIT).unwrap()[0];
+        let row = &list_newest(&c, LIST_LIMIT, None).unwrap()[0];
         set_read(&c, row.id, true).unwrap();
         insert_many(&c, id, &[article("x", Some(1))], 9).unwrap();
-        let rows = list_newest(&c, LIST_LIMIT).unwrap();
+        let rows = list_newest(&c, LIST_LIMIT, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].read);
     }
@@ -107,7 +117,7 @@ mod tests {
         insert_many(&c, b, &[article("undated", None)], 200).unwrap(); // sorts as 200
         insert_many(&c, a, &[article("new", Some(300))], 150).unwrap();
         let titles: Vec<_> =
-            list_newest(&c, LIST_LIMIT).unwrap().into_iter().map(|r| r.title).collect();
+            list_newest(&c, LIST_LIMIT, None).unwrap().into_iter().map(|r| r.title).collect();
         assert_eq!(titles, vec!["Title new", "Title undated", "Title old"]);
     }
 
@@ -119,7 +129,7 @@ mod tests {
             .map(|i| article(&i.to_string(), Some(i)))
             .collect();
         insert_many(&c, id, &many, 0).unwrap();
-        let rows = list_newest(&c, LIST_LIMIT).unwrap();
+        let rows = list_newest(&c, LIST_LIMIT, None).unwrap();
         assert_eq!(rows.len(), LIST_LIMIT);
         assert_eq!(rows[0].sort_time, LIST_LIMIT as i64 + 19);
         assert_eq!(rows.last().unwrap().sort_time, 20);
@@ -131,9 +141,24 @@ mod tests {
         let mut untitled = article("u", Some(1));
         untitled.title = None;
         feeds::subscribe(&mut c, &new_feed("https://a"), &[untitled], 0).unwrap();
-        let row = &list_newest(&c, LIST_LIMIT).unwrap()[0];
+        let row = &list_newest(&c, LIST_LIMIT, None).unwrap()[0];
         assert_eq!(row.feed_title, "Feed https://a");
         assert_eq!(row.title, "(untitled)");
         assert!(!row.read);
+    }
+
+    #[test]
+    fn filtered_list_contains_only_that_feed() {
+        let mut c = conn();
+        let a = feeds::subscribe(&mut c, &new_feed("https://a"), &[], 0).unwrap();
+        let b = feeds::subscribe(&mut c, &new_feed("https://b"), &[], 0).unwrap();
+        insert_many(&c, a, &[article("a1", Some(1)), article("a2", Some(3))], 0).unwrap();
+        insert_many(&c, b, &[article("b1", Some(2))], 0).unwrap();
+        let rows = list_newest(&c, LIST_LIMIT, Some(a)).unwrap();
+        let titles: Vec<_> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["Title a2", "Title a1"]);
+        assert!(rows.iter().all(|r| r.feed_id == a));
+        assert_eq!(list_newest(&c, 1, Some(a)).unwrap().len(), 1);
+        assert_eq!(list_newest(&c, LIST_LIMIT, None).unwrap().len(), 3);
     }
 }

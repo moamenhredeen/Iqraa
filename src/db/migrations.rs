@@ -38,6 +38,10 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX articles_sort ON articles(COALESCE(published_at, fetched_at) DESC);
     CREATE INDEX articles_unread ON articles(feed_id, read);
     "#,
+    // v2: keep the per-feed (filtered) list sorted by index
+    r#"
+    CREATE INDEX articles_feed_sort ON articles(feed_id, COALESCE(published_at, fetched_at) DESC);
+    "#,
 ];
 
 /// Schema version after all migrations are applied.
@@ -79,6 +83,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 2);
+    }
+
+    #[test]
+    fn v1_database_upgrades_to_latest() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[0]).unwrap();
+        tx.pragma_update(None, "user_version", 1).unwrap();
+        tx.commit().unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(version(&conn), LATEST);
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='articles_feed_sort'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
     }
 
     #[test]
