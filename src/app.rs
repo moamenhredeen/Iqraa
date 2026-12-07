@@ -384,7 +384,7 @@ impl App {
     fn scroll_into_view(&mut self, index: usize) -> Task<Message> {
         let top = index as f32 * ROW_HEIGHT;
         let bottom = top + ROW_HEIGHT;
-        let viewport = self.window_height - title_bar::HEIGHT - self.status_bar_height();
+        let viewport = self.list_height();
         let target = if top < self.scroll_y {
             top
         } else if bottom > self.scroll_y + viewport {
@@ -393,7 +393,25 @@ impl App {
             return Task::none();
         };
         self.scroll_y = target;
+        self.drop_stale_hover();
         operation::scroll_to(list::LIST_ID, operation::AbsoluteOffset { x: 0.0, y: target })
+    }
+
+    /// Rows that scroll out of the built window are dropped without an
+    /// `on_exit` (e.g. on a long jump), so the hover is cleared here once its
+    /// row is no longer built. Rows still built update their hover themselves.
+    fn drop_stale_hover(&mut self) {
+        let built = list::visible_range(self.scroll_y, self.list_height(), self.articles.len());
+        if let Some(id) = self.hovered
+            && !self.articles[built].iter().any(|a| a.id == id)
+        {
+            self.hovered = None;
+        }
+    }
+
+    /// Height of the article list area: the window minus the title and status bars.
+    fn list_height(&self) -> f32 {
+        (self.window_height - title_bar::HEIGHT - self.status_bar_height()).max(0.0)
     }
 
     fn status_bar_height(&self) -> f32 {
@@ -697,6 +715,7 @@ impl App {
             },
             Message::ListScrolled(y) => {
                 self.scroll_y = y;
+                self.drop_stale_hover();
                 Task::none()
             }
 
@@ -1180,6 +1199,8 @@ impl App {
             show_feed: self.filter.is_none(),
             empty_hint,
             now,
+            scroll_y: self.scroll_y,
+            height: self.list_height(),
         });
 
         // The widget tree keeps the same shape whether an overlay is open or not:

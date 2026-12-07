@@ -86,13 +86,24 @@ Unread article titles SHALL be shown in full-strength text and read article titl
 - **WHEN** the pointer moves over a row that is not selected
 - **THEN** that row shows a light background
 
-### Requirement: Unobtrusive scrollbar
-The article list's scrollbar SHALL be thin and SHALL only be visible while the pointer is over the list or the list is being scrolled. It SHALL NOT cover row content.
+### Requirement: Scrolling without a scrollbar
+The article list SHALL NOT show a scrollbar, neither on hover nor while scrolling. The list SHALL still scroll with the mouse wheel and the touchpad. Keyboard navigation SHALL keep the selected row visible as before. Rows SHALL use the full width between the window's side insets.
 
-#### Scenario: Idle list
-- **WHEN** the pointer is outside the list
-- **THEN** no scrollbar is visible
-
-#### Scenario: Hover shows scrollbar
+#### Scenario: Hovering a long list
 - **WHEN** the pointer is over a list that is longer than the window
-- **THEN** a thin scrollbar appears at the right edge, in the gap beside the rows
+- **THEN** no scrollbar is shown
+
+#### Scenario: Wheel scrolling
+- **WHEN** the user turns the mouse wheel over a list that is longer than the window
+- **THEN** the list scrolls, and the selection does not change
+
+### Requirement: Responsive long lists
+Scrolling, moving the selection, hovering rows and opening overlays SHALL respond as quickly with a full list of 500 articles as with a few. The work done per update SHALL depend on the number of visible rows, not on the number of listed articles. Scrolling SHALL NOT show blank areas where rows should be.
+
+#### Scenario: Full list
+- **WHEN** the list shows 500 articles
+- **THEN** moving the selection with `j` and `k`, hovering rows and opening the command palette respond without a noticeable delay, as they do with 20 articles
+
+#### Scenario: Fast scrolling
+- **WHEN** the user scrolls quickly through the list with the mouse wheel or touchpad
+- **THEN** every visible part of the list shows rows, with no empty gaps
