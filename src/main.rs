@@ -1,3 +1,7 @@
+// Release builds are GUI apps: no console window when started from Explorer,
+// the Start menu or the installer. Debug builds keep the console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod commands;
 mod config;
