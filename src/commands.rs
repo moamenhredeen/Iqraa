@@ -16,6 +16,8 @@ pub enum Command {
     FeedRemove,
     FeedGoTo,
     ViewAllFeeds,
+    SearchStart,
+    SearchClear,
     FeedsFetchAll,
     FeedsImportOpml,
     FeedsExportOpml,
@@ -45,6 +47,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ArticleLast, "article.last", "Last article"),
     info(Command::FeedGoTo, "feed.go-to", "Go to feed"),
     info(Command::ViewAllFeeds, "view.all-feeds", "Show all feeds"),
+    info(Command::SearchStart, "search.start", "Search articles"),
+    info(Command::SearchClear, "search.clear", "Clear search"),
     info(Command::FeedAdd, "feed.add", "Add feed"),
     info(Command::FeedRemove, "feed.remove", "Remove feed"),
     info(Command::FeedsFetchAll, "feeds.fetch-all", "Fetch all feeds now"),
@@ -93,6 +97,8 @@ mod tests {
             Command::FeedRemove,
             Command::FeedGoTo,
             Command::ViewAllFeeds,
+            Command::SearchStart,
+            Command::SearchClear,
             Command::FeedsFetchAll,
             Command::FeedsImportOpml,
             Command::FeedsExportOpml,
@@ -113,6 +119,8 @@ mod tests {
                 | Command::FeedRemove
                 | Command::FeedGoTo
                 | Command::ViewAllFeeds
+                | Command::SearchStart
+                | Command::SearchClear
                 | Command::FeedsFetchAll
                 | Command::FeedsImportOpml
                 | Command::FeedsExportOpml

@@ -21,6 +21,8 @@ Every user action SHALL be available as a command with a stable id and a human-r
 | `feed.remove` | Remove feed |
 | `feed.go-to` | Go to feed |
 | `view.all-feeds` | Show all feeds |
+| `search.start` | Search articles |
+| `search.clear` | Clear search |
 | `feeds.fetch-all` | Fetch all feeds now |
 | `feeds.import-opml` | Import OPML… |
 | `feeds.export-opml` | Export OPML… |
@@ -44,6 +46,10 @@ Every user action SHALL be available as a command with a stable id and a human-r
 #### Scenario: First and last
 - **WHEN** `article.last` runs on a non-empty list
 - **THEN** the last article becomes selected and is scrolled into view
+
+#### Scenario: Search from the palette
+- **WHEN** the user runs "Search articles" from the command palette
+- **THEN** the palette closes and the search bar opens with its field focused
 
 ### Requirement: Command palette
 `palette.open` SHALL open the command palette overlay. The palette SHALL list all commands by title together with their current key binding, if any, with the text input focused.

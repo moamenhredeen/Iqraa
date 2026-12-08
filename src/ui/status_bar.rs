@@ -19,16 +19,28 @@ fn plural(n: i64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
+/// What the counts are counting: the view's articles, or search matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    Articles,
+    Matches,
+}
+
 /// "12 unread · 340 articles", or "12 unread · 500 of 1234 articles" when the
-/// list shows fewer articles than the view has.
-pub fn counts_label(counts: ViewCounts, listed: usize) -> String {
-    let listed = listed as i64;
-    let articles = if counts.total > listed {
-        format!("{listed} of {} articles", counts.total)
-    } else {
-        plural(counts.total, "article", "articles")
+/// list shows fewer articles than the view has; "2 unread · 37 matches" while
+/// searching.
+pub fn counts_label(counts: ViewCounts, listed: usize, counted: Counted) -> String {
+    let (one, many) = match counted {
+        Counted::Articles => ("article", "articles"),
+        Counted::Matches => ("match", "matches"),
     };
-    format!("{} unread \u{00B7} {articles}", counts.unread)
+    let listed = listed as i64;
+    let items = if counts.total > listed {
+        format!("{listed} of {} {many}", counts.total)
+    } else {
+        plural(counts.total, one, many)
+    };
+    format!("{} unread \u{00B7} {items}", counts.unread)
 }
 
 /// "14/340" for the selected index (0-based) among `listed` articles.
@@ -147,14 +159,19 @@ mod tests {
 
     #[test]
     fn counts() {
-        assert_eq!(counts_label(ViewCounts { total: 340, unread: 12 }, 340), "12 unread \u{00B7} 340 articles");
-        assert_eq!(counts_label(ViewCounts { total: 20, unread: 3 }, 20), "3 unread \u{00B7} 20 articles");
-        assert_eq!(counts_label(ViewCounts { total: 1, unread: 0 }, 1), "0 unread \u{00B7} 1 article");
+        assert_eq!(counts_label(ViewCounts { total: 340, unread: 12 }, 340, Counted::Articles), "12 unread \u{00B7} 340 articles");
+        assert_eq!(counts_label(ViewCounts { total: 20, unread: 3 }, 20, Counted::Articles), "3 unread \u{00B7} 20 articles");
+        assert_eq!(counts_label(ViewCounts { total: 1, unread: 0 }, 1, Counted::Articles), "0 unread \u{00B7} 1 article");
         assert_eq!(
-            counts_label(ViewCounts { total: 1234, unread: 12 }, 500),
+            counts_label(ViewCounts { total: 1234, unread: 12 }, 500, Counted::Articles),
             "12 unread \u{00B7} 500 of 1234 articles"
         );
         assert_eq!(position_label(13, 340), "14/340");
+        // While searching.
+        let m = Counted::Matches;
+        assert_eq!(counts_label(ViewCounts { total: 37, unread: 2 }, 37, m), "2 unread \u{00B7} 37 matches");
+        assert_eq!(counts_label(ViewCounts { total: 1, unread: 1 }, 1, m), "1 unread \u{00B7} 1 match");
+        assert_eq!(counts_label(ViewCounts { total: 812, unread: 9 }, 500, m), "9 unread \u{00B7} 500 of 812 matches");
     }
 
     #[test]

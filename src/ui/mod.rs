@@ -5,6 +5,7 @@ pub mod list;
 pub mod notice;
 mod overlay;
 pub mod picker;
+pub mod search_bar;
 pub mod status_bar;
 pub mod style;
 pub mod title_bar;

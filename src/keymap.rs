@@ -22,6 +22,7 @@ pub const DEFAULT_BINDINGS: &[(&str, Command)] = &[
     ("delete", Command::FeedRemove),
     ("f", Command::FeedGoTo),
     ("F", Command::ViewAllFeeds),
+    ("/", Command::SearchStart),
     ("f5", Command::FeedsFetchAll),
     ("ctrl+p", Command::PaletteOpen),
     ("ctrl+q", Command::AppQuit),
@@ -329,6 +330,9 @@ mod tests {
             km.lookup(&press("f", "F", Modifiers::CTRL | Modifiers::SHIFT).unwrap()),
             Some(Command::FeedGoTo)
         );
+        // "/" on a US layout, and as Shift+7 on a German layout
+        assert_eq!(km.lookup(&press("/", "/", none).unwrap()), Some(Command::SearchStart));
+        assert_eq!(km.lookup(&press("7", "/", Modifiers::SHIFT).unwrap()), Some(Command::SearchStart));
         // Named keys
         let down = chord_from_event(&Key::Named(Named::ArrowDown), &Key::Named(Named::ArrowDown), none).unwrap();
         assert_eq!(km.lookup(&down), Some(Command::ArticleNext));

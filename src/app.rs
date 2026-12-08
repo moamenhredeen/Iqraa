@@ -24,7 +24,7 @@ use crate::shell::{self, ShellEvent, tray::Tray};
 use crate::ui::add_feed::{self, AddFeed, AddFeedMsg, Stage};
 use crate::ui::confirm::{self, PendingAction};
 use crate::ui::list::{self, ROW_HEIGHT};
-use crate::ui::{status_bar, title_bar};
+use crate::ui::{search_bar, status_bar, title_bar};
 use crate::ui::notice::{self, Notice};
 use crate::ui::picker::{self, Picker, PickerItem, PickerMsg};
 use crate::ui::feed_tree::{self, FeedStatus, FeedTree, TreeFeed, TreeMsg};
@@ -38,8 +38,9 @@ const STATUS_MESSAGE_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone)]
 pub struct ListData {
-    /// The filter this list was loaded for; stale loads are dropped.
+    /// The filter and search query this list was loaded for; stale loads are dropped.
     feed: Option<FeedId>,
+    query: Option<String>,
     articles: Vec<ArticleRow>,
     feed_count: i64,
     unread_total: i64,
@@ -65,6 +66,8 @@ pub enum Message {
     ResizeWindow(window::Direction),
     ShowWindow,
     ListScrolled(f32),
+    SearchChanged(String),
+    SearchSubmitted,
 
     ArticlesLoaded(Result<ListData, String>),
     Tick,
@@ -121,6 +124,14 @@ struct FeedFilter {
     title: String,
 }
 
+/// The open search bar.
+#[derive(Debug, Default)]
+struct Search {
+    input: String,
+    /// Whether the text field has keyboard focus (Down then moves to the results).
+    focused: bool,
+}
+
 pub struct App {
     db: Db,
     fetcher: Fetcher,
@@ -162,6 +173,10 @@ pub struct App {
     dialog_pending: bool,
     window_height: f32,
     scroll_y: f32,
+    /// Open search bar (`None` when closed).
+    search: Option<Search>,
+    /// Scroll the selection into view once the next list load arrives.
+    reveal_selection: bool,
 }
 
 /// A parsed OPML file plus the already subscribed URLs.
@@ -285,6 +300,8 @@ impl App {
             dialog_pending: false,
             window_height: INITIAL_SIZE.height,
             scroll_y: 0.0,
+            search: None,
+            reveal_selection: false,
         };
         let boot = Task::batch([
             open.map(Message::WindowOpened),
@@ -332,18 +349,31 @@ impl App {
         self.filter.as_ref().map(|f| f.id)
     }
 
+    /// The FTS query of the open search bar; `None` without words (no filtering).
+    fn search_query(&self) -> Option<String> {
+        self.search.as_ref().and_then(|s| articles::fts_query(&s.input))
+    }
+
     fn load_list(&self) -> Task<Message> {
         let db = self.db.clone();
         let feed = self.filter_id();
+        let query = self.search_query();
         Task::perform(
             async move {
                 db.call(move |c| {
+                    let (rows, counts) = match &query {
+                        Some(q) => {
+                            (articles::search(c, q, feed, articles::LIST_LIMIT)?, articles::search_counts(c, q, feed)?)
+                        }
+                        None => (articles::list_newest(c, articles::LIST_LIMIT, feed)?, articles::view_counts(c, feed)?),
+                    };
                     Ok(ListData {
                         feed,
-                        articles: articles::list_newest(c, articles::LIST_LIMIT, feed)?,
+                        query,
+                        articles: rows,
                         feed_count: feeds::count(c)?,
                         unread_total: articles::unread_count(c)?,
-                        counts: articles::view_counts(c, feed)?,
+                        counts,
                         health: feeds::health(c)?,
                     })
                 })
@@ -409,9 +439,10 @@ impl App {
         }
     }
 
-    /// Height of the article list area: the window minus the title and status bars.
+    /// Height of the article list area: the window minus the title, search and status bars.
     fn list_height(&self) -> f32 {
-        (self.window_height - title_bar::HEIGHT - self.status_bar_height()).max(0.0)
+        let search = if self.search.is_some() { search_bar::HEIGHT } else { 0.0 };
+        (self.window_height - title_bar::HEIGHT - search - self.status_bar_height()).max(0.0)
     }
 
     fn status_bar_height(&self) -> f32 {
@@ -447,6 +478,38 @@ impl App {
             async move { db.call(|c| feeds::health(c)).await.map_err(|e| e.to_string()) },
             Message::HealthLoaded,
         )
+    }
+
+    /// Opens the search bar (or returns to it) with the field focused.
+    fn start_search(&mut self) -> Task<Message> {
+        let search = self.search.get_or_insert_with(Search::default);
+        search.focused = true;
+        Task::batch([operation::focus(search_bar::INPUT_ID), operation::move_cursor_to_end(search_bar::INPUT_ID)])
+    }
+
+    /// Leaves the search field for the results and selects the first one.
+    fn submit_search(&mut self) -> Task<Message> {
+        let Some(search) = &mut self.search else {
+            return Task::none();
+        };
+        search.focused = false;
+        let unfocus = iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus());
+        Task::batch([unfocus, self.select_index(0)])
+    }
+
+    /// Closes the search bar and shows the normal list again, keeping the
+    /// selection (scrolled into view) when it is listed there.
+    fn clear_search(&mut self) -> Task<Message> {
+        let Some(search) = self.search.take() else {
+            return Task::none();
+        };
+        self.reveal_selection = true;
+        let unfocus = if search.focused {
+            iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus())
+        } else {
+            Task::none()
+        };
+        Task::batch([unfocus, self.load_list()])
     }
 
     fn scroll_to_top(&mut self) -> Task<Message> {
@@ -555,6 +618,8 @@ impl App {
                     Message::FeedsListed,
                 )
             }
+            Command::SearchStart => self.start_search(),
+            Command::SearchClear => self.clear_search(),
             Command::ViewAllFeeds => {
                 if self.filter.take().is_none() {
                     return Task::none();
@@ -718,20 +783,34 @@ impl App {
                 self.drop_stale_hover();
                 Task::none()
             }
+            Message::SearchChanged(input) => {
+                let Some(search) = &mut self.search else {
+                    return Task::none();
+                };
+                search.input = input;
+                search.focused = true;
+                self.selected = None;
+                Task::batch([self.scroll_to_top(), self.load_list()])
+            }
+            Message::SearchSubmitted => self.submit_search(),
 
             Message::ArticlesLoaded(Ok(data)) => {
-                if data.feed != self.filter_id() {
-                    return Task::none(); // loaded for a filter that is no longer active
+                if data.feed != self.filter_id() || data.query != self.search_query() {
+                    return Task::none(); // loaded for a filter or query that is no longer active
                 }
                 self.articles = data.articles;
                 self.feed_count = data.feed_count;
                 self.view_counts = data.counts;
                 self.health = data.health;
                 self.set_unread_total(data.unread_total);
-                if self.selected_index().is_none() {
+                let index = self.selected_index();
+                if index.is_none() {
                     self.selected = None;
                 }
-                Task::none()
+                match (std::mem::take(&mut self.reveal_selection), index) {
+                    (true, Some(i)) => self.scroll_into_view(i),
+                    _ => Task::none(),
+                }
             }
             Message::ArticlesLoaded(Err(e)) => {
                 tracing::error!(error = %e, "could not load articles");
@@ -806,6 +885,15 @@ impl App {
                 if self.overlay.is_some() {
                     return self.overlay_key(&key, modifiers).map_or_else(Task::none, |m| self.update(m));
                 }
+                // The search field does not capture Up/Down: Down moves to the
+                // results, Up does nothing (instead of moving the selection).
+                if self.search.as_ref().is_some_and(|s| s.focused) {
+                    match key.as_ref() {
+                        Key::Named(Named::ArrowDown) => return self.submit_search(),
+                        Key::Named(Named::ArrowUp) => return Task::none(),
+                        _ => {}
+                    }
+                }
                 match keymap::chord_from_event(&key, &modified_key, modifiers)
                     .and_then(|chord| self.keymap.lookup(&chord))
                 {
@@ -817,6 +905,9 @@ impl App {
                 if self.overlay.is_some() {
                     self.close_overlay();
                     return Task::none();
+                }
+                if self.search.is_some() {
+                    return self.clear_search();
                 }
                 let escape = keymap::Chord {
                     ctrl: false,
@@ -833,6 +924,10 @@ impl App {
             Message::Run(command) => self.run(command),
             Message::Clicked(id) => {
                 self.selected = Some(id);
+                // A click outside the search field takes its focus.
+                if let Some(search) = &mut self.search {
+                    search.focused = false;
+                }
                 Task::none()
             }
             Message::RowHovered(id) => {
@@ -848,6 +943,9 @@ impl App {
             }
             Message::DoubleClicked(id) => {
                 self.selected = Some(id);
+                if let Some(search) = &mut self.search {
+                    search.focused = false;
+                }
                 self.open_article(id)
             }
             Message::ReadSaved { id, previous, result } => {
@@ -1181,8 +1279,11 @@ impl App {
 
     pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let now = model::now();
+        let searching = self.search_query().is_some();
         let empty_hint = if self.feed_count == 0 {
             format!("No feeds yet. {}", self.hint_for(Command::FeedAdd, "add a feed"))
+        } else if let Some(search) = self.search.as_ref().filter(|_| searching) {
+            format!("No articles match \u{201C}{}\u{201D}.", search.input.trim())
         } else if self.filter.is_some() {
             "No articles in this feed.".to_owned()
         } else {
@@ -1212,7 +1313,12 @@ impl App {
         if let Some(overlay) = self.overlay_view() {
             content = content.push(overlay);
         }
+        // Optional rows come after the content, so opening them keeps the list's place.
         let mut window_body = column![bar, content];
+        if let Some(search) = &self.search {
+            let matches = search_bar::matches_label(searching, self.view_counts.total, self.articles.len());
+            window_body = window_body.push(search_bar::view(&search.input, matches));
+        }
         if self.status_bar {
             window_body = window_body.push(status_bar::view(self.status_view(now)));
         }
@@ -1227,8 +1333,13 @@ impl App {
         let has_feeds = self.feed_count > 0;
         let listed = self.articles.len();
         let fetching = !self.in_flight.is_empty();
+        let counted = if self.search_query().is_some() {
+            status_bar::Counted::Matches
+        } else {
+            status_bar::Counted::Articles
+        };
         status_bar::StatusView {
-            counts: has_feeds.then(|| status_bar::counts_label(self.view_counts, listed)),
+            counts: has_feeds.then(|| status_bar::counts_label(self.view_counts, listed, counted)),
             position: self.selected_index().map(|i| status_bar::position_label(i, listed)),
             message: self.status_message.as_ref().map(|(_, text)| text.as_str()),
             fetch: has_feeds.then(|| {
