@@ -1,0 +1,95 @@
+# Builds and tests Iqraa on Windows, packages iqraa.exe (zip) and an MSI
+# installer (WiX v7), and publishes both as a GitHub release for `v*` tags.
+#
+# Release: bump `version` in Cargo.toml, commit, then
+#   git tag v0.2.0 && git push origin v0.2.0
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  WIX_VERSION: 7.0.1
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # Code signing goes here (sign target/release/iqraa.exe before it is
+      # packed into the MSI), and again after the MSI is built.
+
+      - name: Install WiX
+        run: dotnet tool install --global wix --version ${{ env.WIX_VERSION }}
+
+      # `-acceptEula wix7`: WiX v7 EULA (Open Source Maintenance Fee applies
+      # only above US$10,000 annual revenue; https://docs.firegiant.com/wix/osmf/).
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          wix build installer/iqraa.wxs -acceptEula wix7 -arch x64 `
+            -d Version=${{ steps.version.outputs.version }} `
+            -d BinDir=target/release `
+            -o dist/Iqraa-${{ steps.version.outputs.version }}-x64.msi
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/iqraa.exe, README.md `
+            -DestinationPath dist/Iqraa-${{ steps.version.outputs.version }}-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iqraa-${{ steps.version.outputs.version }}-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

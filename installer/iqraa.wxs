@@ -1,0 +1,78 @@
+<!--
+  Iqraa MSI (WiX v7). Per-user install: no admin rights, files under
+  %LOCALAPPDATA%\Programs\Iqraa, registry under HKCU.
+
+  Build (see .github/workflows/release.yml):
+    wix build installer/iqraa.wxs -acceptEula wix7 -arch x64 -d Version=0.1.0 -d BinDir=target/release -o Iqraa.msi
+
+  `-acceptEula wix7` accepts the WiX v7 EULA (Open Source Maintenance Fee,
+  which applies only above US$10,000 annual revenue; see
+  https://docs.firegiant.com/wix/osmf/).
+
+  Never change the UpgradeCode: it ties all versions together so a newer MSI
+  replaces an installed older one.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Iqraa"
+      Manufacturer="Moamen Hraden"
+      Version="$(var.Version)"
+      UpgradeCode="92971C15-9886-4721-AD36-D1C8DC04A11E"
+      Scope="perUser"
+      Compressed="yes">
+
+    <SummaryInformation Description="Iqraa RSS reader" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Iqraa is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="IqraaIcon" SourceFile="assets/iqraa.ico" />
+    <Property Id="ARPPRODUCTICON" Value="IqraaIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/moamenhredeen/Iqraa" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Iqraa" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Per-user components need an HKCU key path (ICE38) and must remove the
+         folders they create in the user profile (ICE64). -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable">
+        <File Id="IqraaExe" Source="$(var.BinDir)/iqraa.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Iqraa" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+      <Component Id="AppIconPng">
+        <File Id="IqraaPng" Source="assets/iqraa.png" />
+        <RegistryValue Root="HKCU" Key="Software\Iqraa" Name="IconPng" Type="string" Value="[#IqraaPng]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- AppUserModelID used by the app for toasts and taskbar grouping
+         (src/shell/mod.rs: AUMID). Gives notifications the Iqraa name and icon. -->
+    <Component Id="AppUserModelId" Directory="INSTALLFOLDER">
+      <RegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\Iqraa.Reader">
+        <RegistryValue Name="DisplayName" Type="string" Value="Iqraa" KeyPath="yes" />
+        <RegistryValue Name="IconUri" Type="string" Value="[#IqraaPng]" />
+      </RegistryKey>
+    </Component>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+      <Shortcut Id="IqraaShortcut" Name="Iqraa" Description="RSS reader"
+                Target="[#IqraaExe]" WorkingDirectory="INSTALLFOLDER" Icon="IqraaIcon">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Iqraa.Reader" />
+      </Shortcut>
+      <RegistryValue Root="HKCU" Key="Software\Iqraa" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="AppUserModelId" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
