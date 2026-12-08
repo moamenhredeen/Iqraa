@@ -38,15 +38,17 @@
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <!-- Per-user components need an HKCU key path (ICE38) and must remove the
-         folders they create in the user profile (ICE64). -->
+         folders they create in the user profile (ICE64). A component with a file
+         and a registry key path cannot get a generated GUID, so these two have
+         fixed ones: never change them. -->
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
-      <Component Id="MainExecutable">
+      <Component Id="MainExecutable" Guid="0E59B956-100E-4B2B-BBAB-74C5BE0BBE2A">
         <File Id="IqraaExe" Source="$(var.BinDir)/iqraa.exe" />
         <RegistryValue Root="HKCU" Key="Software\Iqraa" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
       </Component>
-      <Component Id="AppIconPng">
+      <Component Id="AppIconPng" Guid="D8AF43F9-D2FE-414D-97EF-23C1416DD955">
         <File Id="IqraaPng" Source="assets/iqraa.png" />
         <RegistryValue Root="HKCU" Key="Software\Iqraa" Name="IconPng" Type="string" Value="[#IqraaPng]" KeyPath="yes" />
       </Component>
